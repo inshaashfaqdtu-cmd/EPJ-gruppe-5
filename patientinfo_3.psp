@@ -1,0 +1,423 @@
+<%
+from mod_python import apache
+import mariadb
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+form = req.form
+
+def get_field(name):
+    v = form.getfirst(name.encode()) or form.getfirst(name)
+    if v is None:
+        return ""
+    try:
+        return v.decode().strip()
+    except AttributeError:
+        return v.strip()
+
+def normalize_cpr(raw):
+    if not raw:
+        return None, ""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) != 10:
+        return None, raw
+    return digits, digits[:6] + "-" + digits[6:]
+
+# --- standardværdier ---
+logged_in_user = get_field("user")
+raw_cpr        = get_field("cpr")
+cpr_digits, cpr = normalize_cpr(raw_cpr)
+
+pt_fornavn = pt_efternavn = pt_adresse = pt_telefon = pt_email = ""
+r_navn = r_relation = r_telefon = r_email = ""
+db_error = ""
+success_msg = ""
+
+samtykke = 0
+samtykke_dato = None
+samtykke_text = ""
+
+# --- opdater ved POST ---
+if req.method == "POST" and cpr_digits:
+    p_navn     = get_field("p_navn")
+    pt_adresse = get_field("p_adresse")
+    pt_telefon = get_field("p_tlf")
+    pt_email   = get_field("p_mail")
+
+    # checkbox – kun med i POST hvis den er krydset
+    samtykke_raw = get_field("samtykke")
+    samtykke = 1 if samtykke_raw else 0
+
+    r_navn     = get_field("r_navn")
+    r_relation = get_field("r_relation")
+    r_telefon  = get_field("r_tlf")
+    r_email    = get_field("r_mail")
+
+    try:
+        conn = mariadb.connect(
+            user=DB_USER, password=DB_PASS,
+            database=DB_NAME, host="localhost"
+        )
+        cur = conn.cursor()
+
+        # find patient via CPR (uanset bindestreg)
+        cur.execute(
+            "SELECT patient_id FROM patient WHERE REPLACE(cpr,'-','') = ?",
+            (cpr_digits,)
+        )
+        row = cur.fetchone()
+
+        if not row:
+            db_error = "Ingen patient med CPR %s." % cpr
+        else:
+            patient_id = row[0]
+
+            parts = (p_navn or "").split(" ", 1)
+            pt_fornavn   = parts[0] if parts[0:] else ""
+            pt_efternavn = parts[1] if len(parts) > 1 else ""
+
+            # opdater patient inkl. email og samtykke
+            if samtykke:
+                cur.execute(
+                    "UPDATE patient "
+                    "SET fornavn = ?, efternavn = ?, adresse = ?, "
+                    "    telefon = ?, email = ?, samtykke = ?, "
+                    "    samtykke_dato = NOW() "
+                    "WHERE patient_id = ?",
+                    (pt_fornavn, pt_efternavn, pt_adresse,
+                     pt_telefon, pt_email, samtykke, patient_id)
+                )
+            else:
+                cur.execute(
+                    "UPDATE patient "
+                    "SET fornavn = ?, efternavn = ?, adresse = ?, "
+                    "    telefon = ?, email = ?, samtykke = ?, "
+                    "    samtykke_dato = NULL "
+                    "WHERE patient_id = ?",
+                    (pt_fornavn, pt_efternavn, pt_adresse,
+                     pt_telefon, pt_email, samtykke, patient_id)
+                )
+
+            # pårørende
+            if r_navn or r_relation or r_telefon or r_email:
+                cur.execute(
+                    "SELECT parorende_id FROM parorende WHERE patient_id = ?",
+                    (patient_id,)
+                )
+                rel = cur.fetchone()
+                if rel:
+                    cur.execute(
+                        "UPDATE parorende "
+                        "SET navn = ?, relation = ?, telefon = ?, email = ? "
+                        "WHERE patient_id = ?",
+                        (r_navn, r_relation, r_telefon, r_email, patient_id)
+                    )
+                else:
+                    cur.execute(
+                        "INSERT INTO parorende (patient_id, navn, relation, telefon, email) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (patient_id, r_navn, r_relation, r_telefon, r_email)
+                    )
+
+            conn.commit()
+            success_msg = "Oplysninger er opdateret."
+
+        cur.close()
+        conn.close()
+
+    except Exception as e:
+        db_error = "Databasefejl ved opdatering: %s" % e
+
+# --- hent data til visning ---
+if cpr_digits and not db_error:
+    try:
+        conn = mariadb.connect(
+            user=DB_USER, password=DB_PASS,
+            database=DB_NAME, host="localhost"
+        )
+        cur = conn.cursor()
+
+        cur.execute(
+            "SELECT patient_id, fornavn, efternavn, adresse, telefon, email, "
+            "       samtykke, samtykke_dato "
+            "FROM patient WHERE REPLACE(cpr,'-','') = ?",
+            (cpr_digits,)
+        )
+        row = cur.fetchone()
+
+        if row:
+            (patient_id, pt_fornavn, pt_efternavn,
+             pt_adresse, pt_telefon, pt_email,
+             samtykke, samtykke_dato) = row
+
+            if pt_adresse in (None, "None"):
+                pt_adresse = ""
+            if pt_telefon in (None, "None"):
+                pt_telefon = ""
+            if pt_email in (None, "None"):
+                pt_email = ""
+
+            if samtykke:
+                samtykke_text = "Samtykke givet: %s" % samtykke_dato
+            else:
+                samtykke_text = "Samtykke ikke givet"
+
+            cur.execute(
+                "SELECT navn, relation, telefon, email "
+                "FROM parorende WHERE patient_id = ? LIMIT 1",
+                (patient_id,)
+            )
+            rel = cur.fetchone()
+            if rel:
+                r_navn, r_relation, r_telefon, r_email = rel
+
+        cur.close()
+        conn.close()
+
+    except Exception as e:
+        if not db_error:
+            db_error = "Databasefejl ved læsning: %s" % e
+
+full_name = ("%s %s" % (pt_fornavn, pt_efternavn)).strip()
+
+# --- links i venstremenu (husker CPR) ---
+if logged_in_user and cpr:
+    q = "?cpr=%s&user=%s" % (cpr, logged_in_user)
+    dashboard_url  = "dashboard_3.psp"   + q
+    diagnoser_url  = "diagnoser_3.psp"   + q
+    journal_url    = "journal_3.psp"     + q
+    medicin_url    = "medicin_3.psp"     + q
+    brugerinfo_url = "brugerinfo_3.psp"  + q
+    patientdb_url  = "patientdatabase_3.psp?user=%s" % logged_in_user
+elif logged_in_user:
+    q = "?user=%s" % logged_in_user
+    dashboard_url  = "dashboard_3.psp"   + q
+    patientdb_url  = "patientdatabase_3.psp" + q
+    diagnoser_url  = "diagnoser_3.psp"   + q
+    journal_url    = "journal_3.psp"     + q
+    medicin_url    = "medicin_3.psp"     + q
+    brugerinfo_url = "brugerinfo_3.psp"  + q
+elif cpr:
+    q = "?cpr=%s" % cpr
+    dashboard_url  = "dashboard_3.psp"   + q
+    diagnoser_url  = "diagnoser_3.psp"   + q
+    journal_url    = "journal_3.psp"     + q
+    medicin_url    = "medicin_3.psp"     + q
+    brugerinfo_url = "brugerinfo_3.psp"  + q
+    patientdb_url  = "patientdatabase_3.psp"
+else:
+    dashboard_url  = "dashboard_3.psp"
+    patientdb_url  = "patientdatabase_3.psp"
+    diagnoser_url  = "diagnoser_3.psp"
+    journal_url    = "journal_3.psp"
+    medicin_url    = "medicin_3.psp"
+    brugerinfo_url = "brugerinfo_3.psp"
+
+if logged_in_user and cpr:
+    patientinfo_url = "patientinfo_3.psp?cpr=%s&user=%s" % (cpr, logged_in_user)
+elif cpr:
+    patientinfo_url = "patientinfo_3.psp?cpr=%s" % cpr
+elif logged_in_user:
+    patientinfo_url = "patientinfo_3.psp?user=%s" % logged_in_user
+else:
+    patientinfo_url = "patientinfo_3.psp"
+
+user_info_text = logged_in_user and ("Logget ind som: %s" % logged_in_user) or "Ikke logget ind"
+%>
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Patientinfo</title>
+  <style>
+    :root {
+      --bg:#d6e4ec; --card:#f5f6f7; --border:#e3e7eb; --text:#0f172a; --muted:#6b7280;
+      --primary:#41a2c6; --primary-hover:#3a92b2;
+      --success:#2e7d32; --success-hover:#256b29;
+      --danger:#c24141; --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      color:var(--text);
+      background:var(--bg);
+    }
+    .app{
+      min-height:100dvh;
+      display:grid;
+      grid-template-columns:260px 1fr;
+      gap:16px;
+      padding:16px;
+    }
+    .sidebar{
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      padding:12px;
+      display:flex;
+      flex-direction:column;
+      gap:10px;
+    }
+    .nav-group{display:flex;flex-direction:column;gap:8px}
+    .nav-link{
+      display:block;text-decoration:none;color:var(--text);
+      background:#fff;border:1px solid var(--border);
+      border-radius:10px;padding:10px 12px;font-weight:600;
+    }
+    .nav-link:hover{border-color:#d7dce1}
+    .nav-link.active{background:var(--primary);color:#fff;border-color:transparent}
+    .spacer{flex:1 1 auto}
+    .logout{
+      display:block;text-align:center;font-weight:700;color:#fff;
+      background:var(--danger);border:none;border-radius:12px;padding:12px;
+      text-decoration:none;
+    }
+    .user-info{font-size:13px;color:var(--muted);padding:4px 2px 8px 2px;}
+
+    .main{display:grid;place-items:start center;}
+    .form-card{
+      width:min(720px,100%);
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:16px;
+      padding:24px;
+    }
+    .form-card h1{margin:0 0 16px;text-align:center;font-size:22px;}
+
+    .grid{
+      display:grid;
+      grid-template-columns:140px 1fr;
+      gap:12px 14px;
+      margin-bottom:18px;
+      align-items:center;
+    }
+    label{font-weight:600}
+    input{
+      width:100%;padding:10px 12px;
+      border:1px solid var(--border);border-radius:10px;
+      font-size:14px;background:#fff;
+    }
+    .section-subtitle{
+      margin:24px 0 12px;
+      text-align:center;
+      font-weight:700;
+    }
+    .msg{
+      margin-bottom:10px;padding:8px 10px;
+      border-radius:8px;font-size:14px;
+    }
+    .msg-success{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;}
+    .msg-error{background:#fff2f2;border:1px solid #f4c7c7;color:#7a0f0f;}
+    .actions{display:flex;justify-content:center;margin-top:20px;}
+    .btn{
+      border:none;cursor:pointer;padding:10px 16px;
+      border-radius:10px;font-weight:700;
+    }
+    .btn-success{background:var(--success);color:#fff;}
+    .btn-success:hover{background:var(--success-hover);}
+    @media (max-width:640px){
+      .grid{grid-template-columns:1fr;}
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="nav-group">
+        <a class="nav-link"        href="<%= dashboard_url %>">Forside</a>
+        <a class="nav-link"        href="<%= patientdb_url %>">CPR-søgning</a>
+        <a class="nav-link active" href="<%= patientinfo_url %>">Patientinfo</a>
+        <a class="nav-link"        href="<%= diagnoser_url %>">Diagnoser</a>
+        <a class="nav-link"        href="<%= journal_url %>">Journalnotat</a>
+        <a class="nav-link"        href="<%= medicin_url %>">Medicin</a>
+        <a class="nav-link"        href="<%= brugerinfo_url %>">Brugerinfo</a>
+      </div>
+      <div class="spacer"></div>
+      <div class="user-info"><%= user_info_text %></div>
+      <a class="logout" href="login_3.psp">Log ud</a>
+    </aside>
+
+    <main class="main">
+      <section class="form-card">
+        <h1>Patientinfo</h1>
+
+        <div class="msg msg-error" style="<%= db_error and '' or 'display:none;' %>">
+          <%= db_error %>
+        </div>
+        <div class="msg msg-success" style="<%= success_msg and '' or 'display:none;' %>">
+          <%= success_msg %>
+        </div>
+
+        <form method="post">
+          <input type="hidden" name="cpr"  value="<%= cpr %>" />
+          <input type="hidden" name="user" value="<%= logged_in_user %>" />
+
+          <div class="grid">
+            <label for="p-navn">Navn</label>
+            <input id="p-navn" name="p_navn" type="text"
+                   value="<%= full_name %>" placeholder="Fx Anna Hansen" />
+
+            <label for="p-cpr">CPR</label>
+            <input id="p-cpr" name="p_cpr" type="text"
+                   value="<%= cpr %>" readonly />
+
+            <label for="p-tlf">TLF</label>
+            <input id="p-tlf" name="p_tlf" type="tel"
+                   value="<%= pt_telefon %>" placeholder="+45 12 34 56 78" />
+
+            <label for="p-adresse">Adresse</label>
+            <input id="p-adresse" name="p_adresse" type="text"
+                   value="<%= pt_adresse %>" placeholder="Vejnavn og nr." />
+
+            <label for="p-mail">E-mail</label>
+            <input id="p-mail" name="p_mail" type="email"
+                   value="<%= pt_email %>" placeholder="navn@hotmail.com" />
+
+            <!-- SAMTYKKE – efter e-mail -->
+            <label for="p-samtykke">Samtykke</label>
+            <div>
+              <input id="p-samtykke" type="checkbox" name="samtykke"
+                     <%= samtykke and "checked" or "" %> />
+              <span style="font-size:13px; margin-left:8px;">
+                Patienten har givet samtykke til, at oplysninger må behandles.
+              </span>
+              <div style="font-size:12px;color:#6b7280;margin-top:4px;">
+                <%= samtykke_text %>
+              </div>
+            </div>
+          </div>
+
+          <h2 class="section-subtitle">Pårørendeinfo</h2>
+
+          <div class="grid">
+            <label for="r-navn">Navn</label>
+            <input id="r-navn" name="r_navn" type="text"
+                   value="<%= r_navn %>" placeholder="Fx Anna Hansen" />
+
+            <label for="r-relation">Relation</label>
+            <input id="r-relation" name="r_relation" type="text"
+                   value="<%= r_relation %>" placeholder="Fx Mor" />
+
+            <label for="r-tlf">Telefon</label>
+            <input id="r-tlf" name="r_tlf" type="tel"
+                   value="<%= r_telefon %>" placeholder="+45 12 34 56 78" />
+
+            <label for="r-mail">E-mail</label>
+            <input id="r-mail" name="r_mail" type="email"
+                   value="<%= r_email %>" placeholder="paroerende@hotmail.com" />
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-success" type="submit">Opdater info</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

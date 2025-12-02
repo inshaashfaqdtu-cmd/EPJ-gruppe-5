@@ -1,0 +1,351 @@
+<%
+from mod_python import apache
+import mariadb, traceback
+
+req.content_type = "text/html; charset=utf-8"
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+# ---------- DEFAULTS ----------
+
+logged_in_user = ""
+cpr_param      = ""
+cpr_digits     = ""
+
+icd10       = ""
+beskrivelse = ""
+start       = ""
+slut        = ""      # NY: slutdato
+status      = ""
+
+patient_tag      = "Ingen patient valgt"
+back_url         = "diagnoser_3.psp"
+error_box        = ""
+success_box      = ""
+form_hidden_attr = ""
+
+sel_empty     = "selected"
+sel_aktiv     = ""
+sel_inaktiv   = ""
+sel_afsluttet = ""
+
+try:
+    form = req.form   # PSP har allerede lavet FieldStorage
+
+    def as_text(v):
+        if v is None:
+            return ""
+        try:
+            return v.decode().strip()
+        except AttributeError:
+            return str(v).strip()
+
+    def get_field(name):
+        return as_text(form.getfirst(name))
+
+    # ---- læs felter fra query-string (GET) ----
+    logged_in_user = get_field("user")
+    cpr_param      = get_field("cpr")
+    icd10          = get_field("icd10")
+    beskrivelse    = get_field("beskrivelse")
+    start          = get_field("start")
+    slut           = get_field("slut")      # NY
+    status         = get_field("status")
+
+    # FALDBACK: hvis user ikke er i URL, så brug session
+    if (not logged_in_user) and ("user" in session):
+        logged_in_user = session["user"]
+
+    cpr_digits = "".join(ch for ch in cpr_param if ch.isdigit())
+
+    # patient-label
+    if cpr_param:
+        patient_tag = "CPR: %s" % cpr_param
+
+    # tilbage-link
+    qs = []
+    if cpr_param:
+        qs.append("cpr=%s" % cpr_param)
+    if logged_in_user:
+        qs.append("user=%s" % logged_in_user)
+    if qs:
+        back_url = "diagnoser_3.psp?" + "&".join(qs)
+
+    created     = False
+    error_msg   = ""
+    success_msg = ""
+
+    # ---- GEM DIAGNOSE NÅR FELTERNE ER UDFYLDT ----
+    # (uanset om method står som GET)
+    if icd10 or beskrivelse or start or slut or status:   # NY: også slut
+        if not (icd10 and beskrivelse and start and status):
+            error_msg = "Udfyld venligst alle felter."
+        elif not cpr_digits:
+            error_msg = "Der er ikke valgt en gyldig patient (CPR mangler)."
+        else:
+            try:
+                conn = mariadb.connect(
+                    user=DB_USER,
+                    password=DB_PASS,
+                    database=DB_NAME,
+                    host="localhost"
+                )
+                cur = conn.cursor()
+
+                # find patient
+                cur.execute(
+                    "SELECT patient_id, fornavn, efternavn "
+                    "FROM patient WHERE REPLACE(cpr,'-','') = ?",
+                    (cpr_digits,)
+                )
+                row = cur.fetchone()
+
+                if not row:
+                    error_msg = "Ingen patient fundet med CPR %s." % cpr_param
+                else:
+                    patient_id, fn, ln = row
+                    full_name = ("%s %s" % (fn, ln)).strip()
+                    patient_tag = "%s (CPR: %s)" % (full_name, cpr_param)
+
+                    # indsæt diagnose – NU MED SLUTDATO
+                    cur.execute(
+                        "INSERT INTO diagnose "
+                        "(patient_id, icd10_kode, beskrivelse, startdato, slutdato, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (patient_id, icd10, beskrivelse, start, (slut or None), status)
+                    )
+                    conn.commit()
+                    created     = True
+                    success_msg = "Diagnosen er gemt for %s." % full_name
+
+                cur.close()
+                conn.close()
+
+            except Exception as e:
+                error_msg = "Databasefejl: %s" % e
+
+    # ---- beskeder ----
+    if error_msg:
+        error_box = '<div class="error-box">%s</div>' % error_msg
+    else:
+        error_box = ""
+
+    if created and not error_msg:
+        success_box = (
+            '<div class="success-box">'
+            '%s<br>'
+            '<strong>ICD-10:</strong> %s<br>'
+            '<strong>Beskrivelse:</strong> %s<br>'
+            '<strong>Status:</strong> %s'
+            '</div>' % (success_msg, icd10, beskrivelse, status)
+        )
+        form_hidden_attr = 'style="display:none;"'
+    else:
+        success_box = ""
+        form_hidden_attr = ""
+
+    # dropdown selected
+    sel_empty     = ""
+    sel_aktiv     = ""
+    sel_inaktiv   = ""
+    sel_afsluttet = ""
+    if status == "":
+        sel_empty = "selected"
+    elif status == "Aktiv":
+        sel_aktiv = "selected"
+    elif status == "Inaktiv":
+        sel_inaktiv = "selected"
+    elif status == "Afsluttet":
+        sel_afsluttet = "selected"
+
+except Exception:
+    tb = traceback.format_exc()
+    error_box = (
+        '<div class="error-box">'
+        'FEJL I SERVERKODEN:<br><pre>%s</pre></div>' % tb
+    )
+
+# ---------- HTML BYGGES SOM ÉN STRING ----------
+
+html = """
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tilføj diagnose</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;
+      --card:#f5f6f7;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      color:var(--text);
+      background:var(--bg);
+      display:grid;
+      place-items:center;
+      padding:24px;
+    }
+    .panel{
+      width:min(900px,100%%);
+      background:#fff;
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      padding:22px;
+      box-shadow:0 6px 22px rgba(0,0,0,.06);
+    }
+    h1{
+      margin:0 0 6px 0;
+      text-align:center;
+      font-size:24px;
+      font-weight:800;
+    }
+    .muted{
+      color:var(--muted);
+      font-size:14px;
+      margin:0 0 12px 0;
+      text-align:center;
+    }
+    .patient-label{
+      text-align:center;
+      margin-bottom:12px;
+      font-size:14px;
+    }
+    .patient-tag{
+      display:inline-block;
+      padding:4px 10px;
+      border-radius:999px;
+      background:#eef6fb;
+      border:1px solid #cbd5e1;
+      font-weight:600;
+    }
+    .form{
+      display:grid;
+      grid-template-columns:220px 1fr;
+      gap:10px 14px;
+      margin-bottom:16px;
+    }
+    .label{font-weight:600;align-self:center;}
+    input, select{
+      width:100%%;
+      padding:10px;
+      border:1px solid var(--border);
+      border-radius:8px;
+      font:inherit;
+      background:#fff;
+    }
+    .btn-save{
+      display:inline-block;
+      background:var(--primary);
+      color:#fff;
+      font-weight:600;
+      border:none;
+      border-radius:8px;
+      padding:10px 16px;
+      cursor:pointer;
+      transition:background .15s ease;
+    }
+    .btn-save:hover{background:var(--primary-hover);}
+    .error-box{
+      margin:0 0 12px 0;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#fff2f2;
+      border:1px solid #f4c7c7;
+      color:#7a0f0f;
+      font-size:14px;
+      white-space:pre-wrap;
+    }
+    .success-box{
+      margin:0 0 12px 0;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#ecfdf5;
+      border:1px solid #a7f3d0;
+      color:#065f46;
+      font-size:14px;
+    }
+    .link-btn{
+      display:inline-block;
+      margin-top:8px;
+      padding:8px 14px;
+      border-radius:8px;
+      border:1px solid var(--border);
+      text-decoration:none;
+      color:var(--text);
+      font-weight:600;
+      background:#f5f6f7;
+    }
+    .link-btn:hover{background:#eef1f4;}
+    .actions{margin-top:8px;}
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h1>Tilføj diagnose</h1>
+    <p class="muted">Opret en diagnose til den valgte patient.</p>
+
+    <div class="patient-label">
+      Aktuel patient:
+      <span class="patient-tag">""" + patient_tag + """</span>
+    </div>
+
+    """ + error_box + success_box + """
+
+    <form class="form" method="get" aria-label="Tilføj diagnose" """ + form_hidden_attr + """>
+      <!-- bevar CPR + user -->
+      <input type="hidden" name="cpr"  value=\"""" + cpr_param + """\" />
+      <input type="hidden" name="user" value=\"""" + logged_in_user + """\" />
+
+      <div class="label">ICD-10 kode</div>
+      <input type="text" name="icd10"
+             placeholder="fx I10"
+             value=\"""" + icd10 + """\" required>
+
+      <div class="label">Beskrivelse</div>
+      <input type="text" name="beskrivelse"
+             placeholder="Diagnosens navn eller beskrivelse"
+             value=\"""" + beskrivelse + """\" required>
+
+      <div class="label">Startdato</div>
+      <input type="date" name="start"
+             value=\"""" + start + """\" required>
+
+      <div class="label">Slutdato</div>
+      <input type="date" name="slut"
+             value=\"""" + slut + """\">
+
+      <div class="label">Status</div>
+      <select name="status" required>
+        <option value="" """ + sel_empty + """>Vælg status</option>
+        <option value="Aktiv" """     + sel_aktiv     + """>Aktiv</option>
+        <option value="Inaktiv" """   + sel_inaktiv   + """>Inaktiv</option>
+        <option value="Afsluttet" """ + sel_afsluttet + """>Afsluttet</option>
+      </select>
+
+      <div></div>
+      <div class="actions">
+        <button type="submit" class="btn-save">Gem diagnose</button>
+      </div>
+    </form>
+
+    <a href=\"""" + back_url + """\" class="link-btn">Tilbage til diagnoser</a>
+  </div>
+</body>
+</html>
+"""
+
+req.write(html)
+%>

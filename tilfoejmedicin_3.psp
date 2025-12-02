@@ -1,0 +1,519 @@
+<%
+from mod_python import apache
+import mariadb, traceback
+
+req.content_type = "text/html; charset=utf-8"
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+# ---------- DEFAULTS ----------
+logged_in_user = ""
+cpr_param      = ""
+cpr_digits     = ""
+
+praeparat  = ""
+styrke     = ""
+form_med   = ""
+dosis      = ""
+indikation = ""
+startdato  = ""
+status     = ""
+
+patient_tag      = "Ingen patient valgt"
+error_box        = ""
+success_box      = ""
+form_hidden_attr = ""
+
+sel_empty     = "selected"
+sel_aktiv     = ""
+sel_inaktiv   = ""
+sel_afsluttet = ""
+
+try:
+    form = req.form
+
+    def as_text(v):
+        if v is None:
+            return ""
+        try:
+            return v.decode().strip()
+        except AttributeError:
+            return str(v).strip()
+
+    def get_field(name):
+        return as_text(form.getfirst(name))
+
+    # ---- læs felter fra URL (GET) ----
+    logged_in_user = get_field("user")
+    cpr_param      = get_field("cpr")
+
+    praeparat      = get_field("praeparat")
+    styrke         = get_field("styrke")
+    form_med       = get_field("form")
+    dosis          = get_field("dosis")
+    indikation     = get_field("indikation")
+    startdato      = get_field("startdato")
+    status         = get_field("status")
+
+    cpr_digits = "".join(ch for ch in cpr_param if ch.isdigit())
+
+    if cpr_param:
+        patient_tag = "CPR: %s" % cpr_param
+
+    created    = False
+    error_msg  = ""
+    success_msg = ""
+
+    # ---- GEM MEDICIN NÅR FELTER FYLDT ----
+    if (praeparat or styrke or form_med or dosis or
+        indikation or startdato or status):
+
+        if not (praeparat and styrke and form_med and dosis
+                and indikation and startdato and status):
+            error_msg = "Udfyld venligst alle felter."
+        elif not cpr_digits:
+            error_msg = "Der er ikke valgt en gyldig patient (CPR mangler)."
+        else:
+            try:
+                conn = mariadb.connect(
+                    user=DB_USER,
+                    password=DB_PASS,
+                    database=DB_NAME,
+                    host="localhost"
+                )
+                cur = conn.cursor()
+
+                # find patient
+                cur.execute(
+                    "SELECT patient_id, fornavn, efternavn "
+                    "FROM patient WHERE REPLACE(cpr,'-','') = ?",
+                    (cpr_digits,)
+                )
+                row = cur.fetchone()
+
+                if not row:
+                    error_msg = "Ingen patient fundet med CPR %s." % cpr_param
+                else:
+                    patient_id, fn, ln = row
+                    full_name = ("%s %s" % (fn, ln)).strip()
+                    patient_tag = "%s (CPR: %s)" % (full_name, cpr_param)
+
+                    # indsæt medicin-post
+                    cur.execute(
+                        "INSERT INTO medicin "
+                        "(patient_id, praeparat, styrke, form, dosis, "
+                        " indikation, startdato, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (patient_id, praeparat, styrke, form_med,
+                         dosis, indikation, startdato, status)
+                    )
+                    conn.commit()
+                    created     = True
+                    success_msg = "Medicinordinationen er gemt for %s." % full_name
+
+                cur.close()
+                conn.close()
+
+            except Exception as e:
+                error_msg = "Databasefejl: %s" % e
+
+    # ---- beskeder ----
+    if error_msg:
+        error_box = '<div class="error-box">%s</div>' % error_msg
+    else:
+        error_box = ""
+
+    if created and not error_msg:
+        success_box = (
+            '<div class="success-box">'
+            '%s<br>'
+            '<strong>Præparat:</strong> %s<br>'
+            '<strong>Dosis:</strong> %s<br>'
+            '<strong>Status:</strong> %s'
+            '</div>' %
+            (success_msg, praeparat, dosis, status)
+        )
+        form_hidden_attr = 'style="display:none;"'
+    else:
+        success_box = ""
+        form_hidden_attr = ""
+
+    # dropdown selected
+    sel_empty     = ""
+    sel_aktiv     = ""
+    sel_inaktiv   = ""
+    sel_afsluttet = ""
+    if status == "":
+        sel_empty = "selected"
+    elif status == "Aktiv":
+        sel_aktiv = "selected"
+    elif status == "Inaktiv":
+        sel_inaktiv = "selected"
+    elif status == "Afsluttet":
+        sel_afsluttet = "selected"
+
+except Exception:
+    tb = traceback.format_exc()
+    error_box = (
+        '<div class="error-box">'
+        'FEJL I SERVERKODEN:<br><pre>%s</pre></div>' % tb
+    )
+
+# ---- NAV-LINKS (samme sidebar som de andre sider) ----
+nav_qs_parts = []
+if logged_in_user:
+    nav_qs_parts.append("user=%s" % logged_in_user)
+if cpr_param:
+    nav_qs_parts.append("cpr=%s" % cpr_param)
+nav_qs = "?" + "&".join(nav_qs_parts) if nav_qs_parts else ""
+
+forside_url     = "dashboard_3.psp"       + nav_qs
+patientdb_url   = "patientdatabase_3.psp" + nav_qs   # CPR-søgning
+patientinfo_url = "patientinfo_3.psp"     + nav_qs
+diagnoser_url   = "diagnoser_3.psp"       + nav_qs
+journal_url     = "journal_3.psp"         + nav_qs
+medicin_url     = "medicin_3.psp"         + nav_qs
+brugerinfo_url  = "brugerinfo_3.psp"      + nav_qs
+sletdb_url      = "sletdatabase_3.psp"    + nav_qs
+logud_url       = "login_3.psp"
+
+if logged_in_user:
+    login_text = "Logget ind som: %s" % logged_in_user
+else:
+    login_text = "Ikke logget ind (ingen bruger i URL)"
+
+# ---------- HTML ----------
+html = """
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Tilføj medicin</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;
+      --sidebar:#f5f6f7;
+      --card:#ffffff;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --danger:#c24141;
+      --danger-hover:#a93737;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      background:var(--bg);
+      color:var(--text);
+    }
+    .layout{
+      min-height:100vh;
+      display:grid;
+      grid-template-columns:260px minmax(0,1fr);
+      gap:16px;
+      padding:16px;
+    }
+    .sidebar{
+      background:var(--sidebar);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:16px 14px;
+      display:flex;
+      flex-direction:column;
+    }
+    .nav-group{
+      display:flex;
+      flex-direction:column;
+      gap:8px;
+      margin-bottom:16px;
+    }
+    .nav-btn{
+      display:block;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:1px solid #e5e7eb;
+      background:#ffffff;
+      text-decoration:none;
+      color:#111827;
+      font-size:14px;
+      font-weight:600;
+      text-align:left;
+    }
+    .nav-btn:hover{background:#eef2f7;}
+    .nav-btn.active{
+      background:var(--primary);
+      color:#ffffff;
+      border-color:var(--primary);
+    }
+    .sidebar-bottom{
+      margin-top:auto;
+      display:flex;
+      flex-direction:column;
+      gap:6px;
+      font-size:11px;
+      color:var(--muted);
+    }
+    .btn-danger{
+      margin-top:8px;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-danger:hover{background:var(--danger-hover);}
+    .btn-logout{
+      margin-top:4px;
+      padding:8px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-logout:hover{background:var(--danger-hover);}
+
+    .main{
+      display:flex;
+      flex-direction:column;
+    }
+    .card{
+      background:var(--card);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:24px 28px;
+      box-shadow:0 4px 12px rgba(15,23,42,.06);
+      width:100%%;
+    }
+    h1{
+      margin:0 0 4px 0;
+      font-size:24px;
+      font-weight:800;
+    }
+    .muted{
+      margin:0 0 10px 0;
+      font-size:14px;
+      color:var(--muted);
+    }
+    .patient-label{
+      margin-bottom:12px;
+      font-size:14px;
+    }
+    .patient-tag{
+      display:inline-block;
+      padding:4px 10px;
+      border-radius:999px;
+      background:#eef6fb;
+      border:1px solid #cbd5e1;
+      font-weight:600;
+    }
+    form{
+      display:grid;
+      grid-template-columns:160px 1fr;
+      gap:12px 20px;
+      margin-top:8px;
+    }
+    .label-cell{
+      font-weight:600;
+      align-self:center;
+      font-size:14px;
+    }
+    .field-cell input,
+    .field-cell select{
+      width:100%%;
+      padding:10px;
+      border-radius:8px;
+      border:1px solid var(--border);
+      background:#f9fafb;
+      font-size:15px;
+      font-family:inherit;
+    }
+    .submit-wrapper{
+      grid-column:2/3;
+      margin-top:10px;
+      display:flex;
+      gap:10px;
+      align-items:center;
+    }
+    .btn-primary{
+      background:var(--primary);
+      color:#fff;
+      padding:10px 18px;
+      border:none;
+      border-radius:8px;
+      font-size:15px;
+      font-weight:600;
+      cursor:pointer;
+      transition:background .15s ease;
+    }
+    .btn-primary:hover{background:var(--primary-hover);}
+    .link-btn{
+      display:inline-block;
+      padding:8px 14px;
+      border-radius:8px;
+      border:1px solid var(--border);
+      text-decoration:none;
+      color:var(--text);
+      font-weight:600;
+      background:#f5f6f7;
+    }
+    .link-btn:hover{background:#eef1f4;}
+    .error-box{
+      margin:0 0 12px 0;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#fff2f2;
+      border:1px solid #f4c7c7;
+      color:#7a0f0f;
+      font-size:14px;
+    }
+    .success-box{
+      margin:0 0 12px 0;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#ecfdf5;
+      border:1px solid #a7f3d0;
+      color:#065f46;
+      font-size:14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+
+    <!-- SIDEBAR -->
+    <aside class="sidebar">
+      <div class="nav-group">
+        <a href="%(forside_url)s"     class="nav-btn">Forside</a>
+        <a href="%(patientdb_url)s"  class="nav-btn">CPR-søgning</a>
+        <a href="%(patientinfo_url)s" class="nav-btn">Patientinfo</a>
+        <a href="%(diagnoser_url)s"   class="nav-btn">Diagnoser</a>
+        <a href="%(journal_url)s"     class="nav-btn">Journalnotat</a>
+        <a href="%(medicin_url)s"     class="nav-btn active">Medicin</a>
+        <a href="%(brugerinfo_url)s"  class="nav-btn">Brugerinfo</a>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div>%(login_text)s</div>
+        <a href="%(logud_url)s" class="btn-logout">Log ud</a>
+      </div>
+    </aside>
+
+    <!-- MAIN -->
+    <main class="main">
+      <section class="card">
+        <h1>Tilføj medicin</h1>
+        <p class="muted">Udfyld felterne herunder for at oprette en ordination.</p>
+
+        <div class="patient-label">
+          Aktuel patient:
+          <span class="patient-tag">%(patient_tag)s</span>
+        </div>
+
+        %(error_box)s
+        %(success_box)s
+
+        <form method="get" %(form_hidden_attr)s>
+          <input type="hidden" name="cpr"  value="%(cpr_param)s" />
+          <input type="hidden" name="user" value="%(logged_in_user)s" />
+
+          <div class="label-cell">Præparat</div>
+          <div class="field-cell">
+            <input type="text" name="praeparat" value="%(praeparat)s" required>
+          </div>
+
+          <div class="label-cell">Styrke</div>
+          <div class="field-cell">
+            <input type="text" name="styrke" value="%(styrke)s" required>
+          </div>
+
+          <div class="label-cell">Form</div>
+          <div class="field-cell">
+            <input type="text" name="form" value="%(form_med)s" required>
+          </div>
+
+          <div class="label-cell">Dosis</div>
+          <div class="field-cell">
+            <input type="text" name="dosis" value="%(dosis)s" required>
+          </div>
+
+          <div class="label-cell">Indikation</div>
+          <div class="field-cell">
+            <input type="text" name="indikation" value="%(indikation)s" required>
+          </div>
+
+          <div class="label-cell">Startdato</div>
+          <div class="field-cell">
+            <input type="date" name="startdato" value="%(startdato)s" required>
+          </div>
+
+          <div class="label-cell">Status</div>
+          <div class="field-cell">
+            <select name="status" required>
+              <option value="" %(sel_empty)s>Vælg status</option>
+              <option value="Aktiv" %(sel_aktiv)s>Aktiv</option>
+              <option value="Inaktiv" %(sel_inaktiv)s>Inaktiv</option>
+              <option value="Afsluttet" %(sel_afsluttet)s>Afsluttet</option>
+            </select>
+          </div>
+
+          <div class="submit-wrapper">
+            <button type="submit" class="btn-primary">Gem medicin</button>
+            <a href="%(medicin_url)s" class="link-btn">Tilbage til medicin</a>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
+""" % {
+    "forside_url": forside_url,
+    "patientdb_url": patientdb_url,
+    "patientinfo_url": patientinfo_url,
+    "diagnoser_url": diagnoser_url,
+    "journal_url": journal_url,
+    "medicin_url": medicin_url,
+    "brugerinfo_url": brugerinfo_url,
+    "sletdb_url": sletdb_url,
+    "login_text": login_text,
+    "logud_url": logud_url,
+    "patient_tag": patient_tag,
+    "error_box": error_box,
+    "success_box": success_box,
+    "form_hidden_attr": form_hidden_attr,
+    "cpr_param": cpr_param,
+    "logged_in_user": logged_in_user,
+    "praeparat": praeparat,
+    "styrke": styrke,
+    "form_med": form_med,
+    "dosis": dosis,
+    "indikation": indikation,
+    "startdato": startdato,
+    "sel_empty": sel_empty,
+    "sel_aktiv": sel_aktiv,
+    "sel_inaktiv": sel_inaktiv,
+    "sel_afsluttet": sel_afsluttet,
+}
+
+req.write(html)
+%>

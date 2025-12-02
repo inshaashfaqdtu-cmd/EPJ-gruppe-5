@@ -1,0 +1,207 @@
+<%
+from mod_python import apache
+import mariadb
+
+req.content_type = "text/html; charset=utf-8"
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+msg_html = ""
+logged_in_user = ""
+
+# --- Helper til bytes/str ---
+def as_text(v):
+    if v is None:
+        return ""
+    try:
+        return v.decode().strip()
+    except AttributeError:
+        return str(v).strip()
+
+form = req.form
+
+# --- Læs user fra URL/POST ---
+logged_in_user = as_text(form.getfirst("user"))
+
+# --- Fallback: hent user fra session hvis ikke i URL ---
+if (not logged_in_user) and ("user" in session):
+    logged_in_user = session["user"]
+
+if req.method == "POST":
+    # Hent som bytes (samme stil som login), derefter decode
+    f = form.getfirst("fornavn".encode())
+    e = form.getfirst("efternavn".encode())
+    c = form.getfirst("cpr".encode())
+
+    if not (f and e and c):
+        msg_html = '<div class="msg error">Udfyld alle felter.</div>'
+    else:
+        fornavn  = f.decode().strip()
+        efternavn = e.decode().strip()
+        cpr      = c.decode().strip()
+
+        try:
+            conn = mariadb.connect(
+                user=DB_USER,
+                password=DB_PASS,
+                database=DB_NAME,
+                host="localhost"
+            )
+            cur = conn.cursor()
+
+            # Indsæt i patient-tabellen
+            cur.execute(
+                "INSERT INTO patient (cpr, fornavn, efternavn) VALUES (?, ?, ?)",
+                (cpr, fornavn, efternavn)
+            )
+
+            conn.commit()
+            cur.close()
+            conn.close()
+
+            msg_html = '<div class="msg success">Nød-CPR er oprettet i databasen.</div>'
+
+        except Exception as err:
+            msg_html = '<div class="msg error">Databasefejl: %s</div>' % err
+
+# --- Tilbage-link med user ---
+back_url = "patientdatabase_3.psp"
+if logged_in_user:
+    back_url += "?user=" + logged_in_user
+
+PAGE = """
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Opret Nød-CPR</title>
+  <style>
+    :root{
+      --bg:#d6e4ec; --card:#f5f6f7; --border:#e3e7eb; --text:#0f172a; --muted:#6b7280;
+      --primary:#41a2c6; --primary-hover:#3a92b2; --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%%}
+    body{
+      margin:0;
+      font-family:Cambria,Georgia,"Times New Roman",serif;
+      color:var(--text);
+      background:var(--bg);
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      padding:24px;
+    }
+    .card{
+      width:min(420px,92vw);
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      padding:24px 26px 26px;
+      box-shadow:0 6px 22px rgba(0,0,0,.06);
+    }
+    h1{
+      margin:0 0 18px 0;
+      text-align:center;
+      font-size:28px;
+      font-weight:800;
+    }
+    .field{margin:12px 0}
+    .input{
+      width:100%%; height:48px; padding:0 14px;
+      border:1px solid #cfd6dc; border-radius:10px;
+      background:#fff; font-size:16px;
+    }
+    .input::placeholder{color:#98a0aa}
+    .btn{
+      display:inline-block;
+      min-width:120px;
+      height:44px;
+      padding:0 18px;
+      border-radius:999px;
+      border:1px solid var(--primary);
+      font-weight:700; font-size:15px;
+      cursor:pointer;
+      background:var(--primary); color:#fff;
+      margin-top:10px;
+    }
+    .btn:hover{ background:var(--primary-hover); }
+    .btn.secondary{
+      background:#fff;
+      color:var(--primary);
+      margin-left:8px;
+    }
+    .btn.secondary:hover{
+      background:#eef6fb;
+    }
+    .help{
+      margin-top:10px;
+      text-align:center;
+      color:var(--muted);
+      font-size:14px;
+    }
+    .msg{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:10px;
+      font-size:14px;
+    }
+    .success{
+      border:1px solid #a7f3d0;
+      background:#ecfdf5;
+      color:#065f46;
+    }
+    .error{
+      border:1px solid #f4c7c7;
+      background:#fff2f2;
+      color:#7a0f0f;
+    }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="noedcpr_33.psp" novalidate>
+    <h1>Opret Nød-CPR</h1>
+
+    %s
+
+    <!-- Sørg for at user følger med -->
+    <input type="hidden" name="user" value="%s"/>
+
+    <div class="field">
+      <input class="input" type="text" name="fornavn" placeholder="Fornavn" required />
+    </div>
+
+    <div class="field">
+      <input class="input" type="text" name="efternavn" placeholder="Efternavn" required />
+    </div>
+
+    <div class="field">
+      <input class="input" type="text" name="cpr"
+             placeholder="DDMMÅÅ-XXXX"
+             inputmode="numeric"
+             pattern="^(\\d{10}|\\d{6}-\\d{4})$"
+             title="Format: DDMMÅÅ-XXXX eller 10 cifre"
+             required />
+    </div>
+
+    <div>
+      <button class="btn" type="submit">Opret</button>
+      <button class="btn secondary" type="button"
+              onclick="window.location.href='%s'">
+        Tilbage til patientdatabase
+      </button>
+    </div>
+
+    <div class="help">
+      Opret Nød-CPR ved ugyldig status i CPR-registrering.
+    </div>
+  </form>
+</body>
+</html>
+""" % (msg_html, logged_in_user, back_url)
+
+req.write(PAGE)
+%>

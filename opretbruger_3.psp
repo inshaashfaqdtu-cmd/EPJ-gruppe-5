@@ -1,0 +1,185 @@
+<%
+# Opret bruger (ingen session, kun database)
+
+from mod_python import apache
+import mariadb
+
+# ---- Databaseoplysninger ----
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+created = False
+error   = ""
+username = ""
+role     = ""
+
+# Læs formularfelter
+form = req.form
+u_b = form.getfirst("username".encode())
+p_b = form.getfirst("password".encode())
+r_b = form.getfirst("role".encode())
+
+if u_b or p_b or r_b:
+    username = u_b.decode().strip() if u_b else ""
+    password = p_b.decode() if p_b else ""
+    role     = r_b.decode() if r_b else ""
+
+    if not username or not password or not role:
+        error = "Udfyld venligst alle felter."
+    else:
+        try:
+            conn = mariadb.connect(
+                user=DB_USER,
+                password=DB_PASS,
+                database=DB_NAME,
+                host="localhost"
+            )
+            cur = conn.cursor()
+
+            # Tjek om brugernavn allerede findes
+            cur.execute("SELECT bruger_id FROM bruger WHERE brugernavn=?", (username,))
+            if cur.fetchone():
+                error = "Brugernavnet findes allerede."
+            else:
+                # Indsæt ny bruger
+                cur.execute(
+                    "INSERT INTO bruger (brugernavn, adgangskode, rolle) VALUES (?, ?, ?)",
+                    (username, password, role)
+                )
+                conn.commit()
+                created = True
+
+            cur.close()
+            conn.close()
+
+        except Exception as e:
+            error = "Databasefejl: %s" % e
+# Første gang siden vises → created=False, error=""
+%>
+
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Opret bruger</title>
+
+  <style>
+    :root{
+      --bg:#d6e4ec; --card:#f5f6f7; --border:#e3e7eb; --text:#0f172a;
+      --primary:#41a2c6; --primary-hover:#3a92b2;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0; min-height:100vh; display:grid; place-items:center;
+      background:var(--bg);
+      font-family:Cambria,Georgia,"Times New Roman",serif; color:var(--text);
+      padding:24px;
+    }
+    .card{
+      width:min(420px,92vw);
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      box-shadow:0 6px 22px rgba(0,0,0,.06);
+      padding:22px;
+    }
+    h1{
+      margin:0 0 18px; text-align:center;
+      font-size:28px; font-weight:800;
+    }
+    label{display:block; font-weight:700; margin:12px 0 6px}
+    input, select, button{
+      width:100%; height:48px;
+      border-radius:10px; font-size:16px; padding:0 14px;
+      border:1px solid #cfd6dc;
+    }
+    input, select{background:#fff;}
+    .error-box{
+      margin-top:8px; padding:10px 12px; border-radius:10px;
+      background:#fff2f2; border:1px solid #f4c7c7; color:#7a0f0f; font-size:14px;
+    }
+    .success-box{
+      margin-top:8px; padding:10px 12px; border-radius:10px;
+      background:#ecfdf5; border:1px solid #a7f3d0; color:#065f46; font-size:14px;
+    }
+    .btn{
+      font-weight:700; cursor:pointer; border:1px solid transparent;
+      transition:.2s;
+    }
+    .btn.primary{ background:var(--primary); color:#fff; border-color:var(--primary); }
+    .btn.primary:hover{ background:var(--primary-hover); }
+    .btn.ghost{ background:#fff; color:#1f3a47; border-color:#bcd0da; }
+    .btn.ghost:hover{ border-color:#9fbac6; }
+    .spacer{height:10px}
+  </style>
+</head>
+
+<body>
+  <main class="card">
+    <h1>Opret bruger</h1>
+
+    <!-- Succes -->
+    <div class="success-box" style="<%= created and '' or 'display:none;' %>">
+      Bruger oprettet: <strong><%= username %></strong> (<%= role %>)
+    </div>
+
+    <!-- Fejl -->
+    <div class="error-box" style="<%= error and '' or 'display:none;' %>">
+      <%= error %>
+    </div>
+
+    <!-- Formular (skjules hvis created=True) -->
+    <div style="<%= created and 'display:none;' or '' %>">
+      <form method="post" novalidate>
+
+        <label for="username">Brugernavn</label>
+        <input id="username" name="username" type="text" placeholder="Vælg brugernavn" required />
+
+        <label for="password">Adgangskode</label>
+        <input id="password" name="password" type="password" placeholder="Vælg adgangskode" required />
+
+        <label for="role">Rolle</label>
+        <select id="role" name="role" required>
+          <option value="" disabled selected>Vælg rolle</option>
+          <option value="patient">Patient</option>
+          <option value="sygeplejerske">Sygeplejerske</option>
+          <option value="læge">Læge</option>
+          <option value="admin">Admin</option>
+        </select>
+
+        <div class="spacer"></div>
+        <button class="btn primary" type="submit">Opret bruger</button>
+      </form>
+
+      <div class="spacer"></div>
+
+      <!-- Tilbage til login_3.psp -->
+      <form action="login_3.psp" method="get">
+        <button class="btn ghost" type="submit">Tilbage til login</button>
+      </form>
+    </div>
+
+    <!-- Knap efter succes -->
+    <div style="<%= created and '' or 'display:none;' %>">
+      <div class="spacer"></div>
+      <form action="login_3.psp" method="get">
+        <button class="btn primary" type="submit">Tilbage til login</button>
+      </form>
+    </div>
+
+  </main>
+
+  <script>
+    const created = <%= (created and "true") or "false" %>;
+    if (created) {
+      // Autoredirect til login efter oprettelse
+      setTimeout(() => {
+        window.location.href = "login_3.psp";
+      }, 0);
+    }
+  </script>
+</body>
+</html>

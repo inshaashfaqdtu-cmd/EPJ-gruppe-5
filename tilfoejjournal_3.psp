@@ -1,0 +1,569 @@
+<%
+from mod_python import apache
+import mariadb, traceback
+
+req.content_type = "text/html; charset=utf-8"
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+# ---------- DEFAULTS ----------
+logged_in_user = ""
+cpr_param      = ""
+cpr_digits     = ""
+
+patient_name = "Ukendt patient"
+patient_cpr  = "-"
+patient_tag  = "Ingen patient valgt"
+
+# journalfelter
+senest   = ""
+start    = ""
+slut     = ""
+sted     = ""
+lok      = ""
+diag     = ""
+notat    = ""
+
+error_box        = ""
+success_box      = ""
+info_box         = ""
+form_hidden_attr = ""
+
+try:
+    form = req.form
+
+    def as_text(v):
+        if v is None:
+            return ""
+        try:
+            return v.decode().strip()
+        except AttributeError:
+            return str(v).strip()
+
+    def get_field(name):
+        return as_text(form.getfirst(name))
+
+    # --- user + cpr + felter fra URL (GET) ---
+    logged_in_user = get_field("user")
+    cpr_param      = get_field("cpr")
+    senest         = get_field("senest_opdateret")
+    start          = get_field("forloeb_startdato")
+    slut           = get_field("afsluttet_forloeb")
+    sted           = get_field("behandlingssted")
+    lok            = get_field("lokation")
+    diag           = get_field("diagnose")
+    notat          = get_field("notat")
+
+    cpr_digits = "".join(ch for ch in cpr_param if ch.isdigit())
+    if cpr_param:
+        patient_cpr = cpr_param
+        patient_tag = "CPR: %s" % cpr_param
+
+    # --- QS til links (tilbage / nav) ---
+    qs_parts = []
+    if cpr_param:
+        qs_parts.append("cpr=%s" % cpr_param)
+    if logged_in_user:
+        qs_parts.append("user=%s" % logged_in_user)
+    qs_str = "?" + "&".join(qs_parts) if qs_parts else ""
+
+    back_url = "journal_3.psp" + qs_str
+
+    created   = False
+    error_msg = ""
+    success_msg = ""
+
+    # --- HENT PATIENTNAVN HVIS CPR FINDES ---
+    if cpr_digits:
+        try:
+            conn = mariadb.connect(
+                user=DB_USER,
+                password=DB_PASS,
+                database=DB_NAME,
+                host="localhost"
+            )
+            cur = conn.cursor()
+
+            cur.execute(
+                "SELECT patient_id, fornavn, efternavn "
+                "FROM patient WHERE REPLACE(cpr,'-','') = ?",
+                (cpr_digits,)
+            )
+            row = cur.fetchone()
+            if row:
+                patient_id, fn, ln = row
+                patient_name = ("%s %s" % (fn, ln)).strip()
+                patient_tag  = "%s (CPR: %s)" % (patient_name, cpr_param)
+            else:
+                info_box = "Ingen patient fundet med CPR %s." % cpr_param
+                patient_id = None
+
+            cur.close()
+            conn.close()
+        except Exception as e:
+            error_msg = "Databasefejl ved opslag af patient: %s" % e
+            patient_id = None
+    else:
+        patient_id = None
+        info_box = "Der er ikke valgt nogen patient (CPR mangler i URL’en)."
+
+    # --- GEM JOURNALNOTAT HVIS FELTER ER UDFYLDT ---
+    if (senest or start or slut or sted or lok or diag or notat):
+        if not (senest and start and slut and sted and lok and diag and notat):
+            error_msg = "Udfyld venligst alle felter."
+        elif not patient_id:
+            if not error_msg:
+                error_msg = "Kan ikke gemme journal – patient er ikke fundet."
+        else:
+            try:
+                conn = mariadb.connect(
+                    user=DB_USER,
+                    password=DB_PASS,
+                    database=DB_NAME,
+                    host="localhost"
+                )
+                cur = conn.cursor()
+
+                cur.execute(
+                    "INSERT INTO journal "
+                    "(patient_id, senest_opdateret, forloeb_startdato, "
+                    " afsluttet_forloeb, behandlingssted, lokation, diagnose, notat) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (patient_id, senest, start, slut, sted, lok, diag, notat)
+                )
+                conn.commit()
+                created = True
+                success_msg = "Journalnotatet er gemt for %s." % patient_name
+
+                cur.close()
+                conn.close()
+            except Exception as e:
+                error_msg = "Databasefejl ved indsættelse: %s" % e
+
+    # --- byg beskedbokse ---
+    if error_msg:
+        error_box = '<div class="error-box">%s</div>' % error_msg
+    else:
+        error_box = ""
+
+    if created and not error_msg:
+        success_box = (
+            '<div class="success-box">%s<br>'
+            '<strong>Diagnose:</strong> %s<br>'
+            '<strong>Senest opdateret:</strong> %s'
+            '</div>' % (success_msg, diag, senest)
+        )
+        form_hidden_attr = 'style="display:none;"'
+    else:
+        success_box = ""
+        form_hidden_attr = ""
+
+except Exception:
+    tb = traceback.format_exc()
+    error_box = (
+        '<div class="error-box">'
+        'FEJL I SERVERKODEN:<br><pre>%s</pre></div>' % tb
+    )
+
+# ---- NAV-LINKS (samme som journal_3.psp) ----
+nav_qs_parts = []
+if logged_in_user:
+    nav_qs_parts.append("user=%s" % logged_in_user)
+if cpr_param:
+    nav_qs_parts.append("cpr=%s" % cpr_param)
+nav_qs = "?" + "&".join(nav_qs_parts) if nav_qs_parts else ""
+
+forside_url     = "dashboard_3.psp"     + nav_qs
+cprsoeg_url     = "cprsoegning_3.psp"   + nav_qs
+patientinfo_url = "patientinfo_3.psp"   + nav_qs
+diagnoser_url   = "diagnoser_3.psp"     + nav_qs
+journal_url     = "journal_3.psp"       + nav_qs
+medicin_url     = "medicin_3.psp"       + nav_qs
+brugerinfo_url  = "brugerinfo_3.psp"    + nav_qs
+sletdb_url      = "sletdatabase_3.psp"  + nav_qs
+
+if logged_in_user:
+    login_text = "Logget ind som: %s" % logged_in_user
+else:
+    login_text = "Ikke logget ind (ingen bruger i URL)"
+
+logud_url = "login_3.psp"
+
+# ---------- HTML SOM ÉN STRING ----------
+html = """
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tilføj journalnotat</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;
+      --sidebar:#f5f6f7;
+      --card:#ffffff;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --danger:#c24141;
+      --danger-hover:#a93737;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      background:var(--bg);
+      color:var(--text);
+    }
+
+    .layout{
+      min-height:100vh;
+      display:grid;
+      grid-template-columns:260px minmax(0,1fr);
+      gap:16px;
+      padding:16px;
+    }
+
+    .sidebar{
+      background:var(--sidebar);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:16px 14px;
+      display:flex;
+      flex-direction:column;
+    }
+    .nav-group{
+      display:flex;
+      flex-direction:column;
+      gap:8px;
+      margin-bottom:16px;
+    }
+    .nav-btn{
+      display:block;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:1px solid #e5e7eb;
+      background:#ffffff;
+      text-decoration:none;
+      color:#111827;
+      font-size:14px;
+      font-weight:600;
+      text-align:left;
+    }
+    .nav-btn:hover{background:#eef2f7;}
+    .nav-btn.active{
+      background:var(--primary);
+      color:#ffffff;
+      border-color:var(--primary);
+    }
+
+    .sidebar-bottom{
+      margin-top:auto;
+      display:flex;
+      flex-direction:column;
+      gap:6px;
+      font-size:11px;
+      color:var(--muted);
+    }
+    .btn-danger{
+      margin-top:8px;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-danger:hover{background:var(--danger-hover);}
+    .btn-logout{
+      margin-top:4px;
+      padding:8px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-logout:hover{background:var(--danger-hover);}
+
+    .main{
+      display:flex;
+      flex-direction:column;
+    }
+    .card{
+      background:var(--card);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:20px 24px;
+      box-shadow:0 4px 12px rgba(15,23,42,.06);
+      width:100%%;
+      max-width:900px;
+    }
+
+    .card-header{
+      margin-bottom:14px;
+    }
+    h1{
+      margin:0 0 6px 0;
+      font-size:24px;
+      font-weight:800;
+    }
+    .subtitle{
+      margin:0 0 6px 0;
+      font-size:14px;
+      color:var(--muted);
+    }
+    .patient-line{
+      font-size:14px;
+    }
+    .badge{
+      display:inline-block;
+      padding:3px 10px;
+      border-radius:999px;
+      background:#eef6fb;
+      border:1px solid #cbd5e1;
+      font-size:13px;
+      font-weight:600;
+    }
+
+    .error-box{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#fff2f2;
+      border:1px solid #f4c7c7;
+      color:#7a0f0f;
+      font-size:13px;
+      white-space:pre-wrap;
+    }
+    .success-box{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#ecfdf5;
+      border:1px solid #a7f3d0;
+      color:#065f46;
+      font-size:13px;
+    }
+    .info-box{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#eff6ff;
+      border:1px solid #bfdbfe;
+      color:#1d4ed8;
+      font-size:13px;
+    }
+
+    form{
+      display:grid;
+      grid-template-columns:220px minmax(0,1fr);
+      gap:10px 16px;
+      margin-top:4px;
+    }
+    .label-cell{
+      font-weight:600;
+      align-self:center;
+      font-size:14px;
+    }
+    .field-cell input,
+    .field-cell textarea{
+      width:100%%;
+      padding:10px;
+      border-radius:8px;
+      border:1px solid var(--border);
+      background:#fff;
+      font-size:14px;
+      font-family:inherit;
+    }
+    textarea{
+      min-height:140px;
+      resize:vertical;
+    }
+
+    .form-actions{
+      grid-column:2/3;
+      margin-top:6px;
+      display:flex;
+      gap:8px;
+    }
+    .btn-primary{
+      background:var(--primary);
+      color:#fff;
+      border:none;
+      border-radius:8px;
+      padding:9px 16px;
+      font-size:14px;
+      font-weight:600;
+      cursor:pointer;
+    }
+    .btn-primary:hover{background:var(--primary-hover);}
+    .btn-link{
+      background:#f5f6f7;
+      border:1px solid var(--border);
+      border-radius:8px;
+      padding:8px 14px;
+      font-size:14px;
+      font-weight:600;
+      text-decoration:none;
+      color:#111827;
+      display:inline-flex;
+      align-items:center;
+      justify-content:center;
+    }
+    .btn-link:hover{background:#eef2f7;}
+
+    @media(max-width:860px){
+      .layout{
+        grid-template-columns:1fr;
+      }
+      .main{
+        order:1;
+      }
+      .sidebar{
+        order:0;
+      }
+      .card{
+        max-width:none;
+      }
+      form{
+        grid-template-columns:1fr;
+      }
+      .form-actions{
+        grid-column:1/-1;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+
+    <aside class="sidebar">
+      <div class="nav-group">
+        <a href="%(forside_url)s"     class="nav-btn">Forside</a>
+        <a href="%(cprsoeg_url)s"     class="nav-btn">CPR-søgning</a>
+        <a href="%(patientinfo_url)s" class="nav-btn">Patientinfo</a>
+        <a href="%(diagnoser_url)s"   class="nav-btn">Diagnoser</a>
+        <a href="%(journal_url)s"     class="nav-btn active">Journalnotat</a>
+        <a href="%(medicin_url)s"     class="nav-btn">Medicin</a>
+        <a href="%(brugerinfo_url)s"  class="nav-btn">Brugerinfo</a>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div>%(login_text)s</div>
+        <a href="%(logud_url)s" class="btn-logout">Log ud</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <section class="card">
+        <div class="card-header">
+          <h1>Tilføj journalnotat</h1>
+          <p class="subtitle">Udfyld felterne herunder for at oprette et journalnotat.</p>
+          <div class="patient-line">
+            Aktuel patient:
+            <span class="badge">%(patient_tag)s</span>
+          </div>
+        </div>
+
+        %(error_box)s
+        %(info_box)s
+        %(success_box)s
+
+        <form method="get" %(form_hidden_attr)s>
+          <!-- bevar CPR + user -->
+          <input type="hidden" name="cpr"  value="%(cpr_param)s" />
+          <input type="hidden" name="user" value="%(logged_in_user)s" />
+
+          <div class="label-cell">Senest opdateret</div>
+          <div class="field-cell">
+            <input type="date" name="senest_opdateret" value="%(senest)s" required />
+          </div>
+
+          <div class="label-cell">Forløb startdato</div>
+          <div class="field-cell">
+            <input type="date" name="forloeb_startdato" value="%(start)s" required />
+          </div>
+
+          <div class="label-cell">Afsluttet forløb</div>
+          <div class="field-cell">
+            <input type="date" name="afsluttet_forloeb" value="%(slut)s" required />
+          </div>
+
+          <div class="label-cell">Behandlingssted</div>
+          <div class="field-cell">
+            <input type="text" name="behandlingssted" value="%(sted)s" required />
+          </div>
+
+          <div class="label-cell">Lokation</div>
+          <div class="field-cell">
+            <input type="text" name="lokation" value="%(lok)s" required />
+          </div>
+
+          <div class="label-cell">Diagnose</div>
+          <div class="field-cell">
+            <input type="text" name="diagnose" value="%(diag)s" required />
+          </div>
+
+          <div class="label-cell">Notat</div>
+          <div class="field-cell">
+            <textarea name="notat" required>%(notat)s</textarea>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-primary">Gem journalnotat</button>
+            <a href="%(back_url)s" class="btn-link">Tilbage til journal</a>
+          </div>
+        </form>
+      </section>
+    </main>
+
+  </div>
+</body>
+</html>
+""" % {
+    "forside_url": forside_url,
+    "cprsoeg_url": cprsoeg_url,
+    "patientinfo_url": patientinfo_url,
+    "diagnoser_url": diagnoser_url,
+    "journal_url": journal_url,
+    "medicin_url": medicin_url,
+    "brugerinfo_url": brugerinfo_url,
+    "sletdb_url": sletdb_url,
+    "login_text": login_text,
+    "logud_url": logud_url,
+    "patient_tag": patient_tag,
+    "error_box": error_box,
+    "info_box": ('<div class="info-box">%s</div>' % info_box) if info_box else "",
+    "success_box": success_box,
+    "form_hidden_attr": form_hidden_attr,
+    "cpr_param": cpr_param,
+    "logged_in_user": logged_in_user,
+    "senest": senest,
+    "start": start,
+    "slut": slut,
+    "sted": sted,
+    "lok": lok,
+    "diag": diag,
+    "notat": notat,
+    "back_url": back_url,
+}
+
+req.write(html)
+%>

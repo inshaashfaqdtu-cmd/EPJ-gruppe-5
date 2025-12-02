@@ -1,0 +1,541 @@
+<%
+from mod_python import apache
+import mariadb, traceback, json
+
+# standard: html, men kan overskrives hvis vi sender JSON
+req.content_type = "text/html; charset=utf-8"
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+# --------- defaults ----------
+logged_in_user = ""
+cpr_param      = ""
+cpr_digits     = ""
+export_format  = ""       # "json" eller ""
+
+patient_name = "Ukendt patient"
+patient_cpr  = "-"
+journal_rows = []      # (senest, start, slut, sted, lokation, diagnose, notat)
+
+error_msg = ""
+info_msg  = ""
+add_url = ""
+export_json_url = ""
+output = ""   # det vi til sidst skriver ud (JSON eller HTML)
+
+try:
+    form = req.form
+
+    def as_text(v):
+        if v is None:
+            return ""
+        try:
+            return v.decode().strip()
+        except AttributeError:
+            return str(v).strip()
+
+    def get_field(name):
+        return as_text(form.getfirst(name))
+
+    # --- læs user + cpr + format fra URL ---
+    logged_in_user = get_field("user")
+    cpr_param      = get_field("cpr")
+    cpr_digits     = "".join(ch for ch in cpr_param if ch.isdigit())
+    export_format  = get_field("format")  # fx "json"
+
+    if cpr_param:
+        patient_cpr = cpr_param
+
+    # querystring til links (tilføj-side)
+    qs_parts = []
+    if cpr_param:
+        qs_parts.append("cpr=%s" % cpr_param)
+    if logged_in_user:
+        qs_parts.append("user=%s" % logged_in_user)
+    qs_str  = "?" + "&".join(qs_parts) if qs_parts else ""
+    add_url = "tilfoejjournal_3.psp" + qs_str
+
+    # URL til JSON eksport: samme parametre + format=json
+    if qs_str:
+        export_json_url = "journal_3.psp" + qs_str + "&format=json"
+    else:
+        export_json_url = "journal_3.psp?format=json"
+
+    if not cpr_digits:
+        info_msg = "Der er ikke valgt nogen patient (CPR mangler i URL’en)."
+    else:
+        conn = mariadb.connect(
+            user=DB_USER,
+            password=DB_PASS,
+            database=DB_NAME,
+            host="localhost"
+        )
+        cur = conn.cursor()
+
+        # 1) find patient via CPR (uden bindestreg)
+        cur.execute(
+            "SELECT patient_id, fornavn, efternavn "
+            "FROM patient WHERE REPLACE(cpr,'-','') = ?",
+            (cpr_digits,)
+        )
+        row = cur.fetchone()
+
+        if not row:
+            info_msg = "Ingen patient fundet med CPR %s." % cpr_param
+        else:
+            patient_id, fn, ln = row
+            patient_name = ("%s %s" % (fn, ln)).strip()
+
+            # 2) hent journalnotater for patient
+            cur.execute(
+                "SELECT senest_opdateret, forloeb_startdato, afsluttet_forloeb, "
+                "       behandlingssted, lokation, diagnose, notat "
+                "FROM journal "
+                "WHERE patient_id = ? "
+                "ORDER BY senest_opdateret DESC",
+                (patient_id,)
+            )
+            for (senest, start, slut, sted, lok, diag, notat) in cur.fetchall():
+                journal_rows.append((
+                    senest or "",
+                    start or "",
+                    slut or "",
+                    sted or "",
+                    lok or "",
+                    diag or "",
+                    notat or "",
+                ))
+
+        cur.close()
+        conn.close()
+
+except Exception:
+    error_msg = traceback.format_exc()
+
+# ---------- JSON-respons hvis format=json ----------
+if export_format == "json":
+    req.content_type = "application/json; charset=utf-8"
+
+    def to_str(v):
+        if v is None:
+            return ""
+        return str(v)
+
+    if error_msg:
+        payload = {
+            "status": "error",
+            "message": to_str(error_msg)
+        }
+    else:
+        payload = {
+            "status": "ok",
+            "patient": {
+                "navn": to_str(patient_name),
+                "cpr": to_str(patient_cpr)
+            },
+            "journalnotater": [
+                {
+                    "senest_opdateret":  to_str(row[0]),
+                    "forloeb_startdato": to_str(row[1]),
+                    "afsluttet_forloeb": to_str(row[2]),
+                    "behandlingssted":   to_str(row[3]),
+                    "lokation":          to_str(row[4]),
+                    "diagnose":          to_str(row[5]),
+                    "notat":             to_str(row[6]),
+                }
+                for row in journal_rows
+            ],
+            "info": to_str(info_msg)
+        }
+
+    output = json.dumps(payload, ensure_ascii=False)
+
+else:
+    # ---- nav-links til sidebar (samme struktur som dashboard/diagnoser) ----
+    nav_qs_parts = []
+    if logged_in_user:
+        nav_qs_parts.append("user=%s" % logged_in_user)
+    if cpr_param:
+        nav_qs_parts.append("cpr=%s" % cpr_param)
+    nav_qs = "?" + "&".join(nav_qs_parts) if nav_qs_parts else ""
+
+    forside_url     = "dashboard_3.psp"     + nav_qs
+    cprsoeg_url     = "cprsoegning_3.psp"   + nav_qs
+    patientinfo_url = "patientinfo_3.psp"   + nav_qs
+    diagnoser_url   = "diagnoser_3.psp"     + nav_qs
+    journal_url     = "journal_3.psp"       + nav_qs
+    medicin_url     = "medicin_3.psp"       + nav_qs
+    brugerinfo_url  = "brugerinfo_3.psp"    + nav_qs
+    sletdb_url      = "sletdatabase_3.psp"  + nav_qs
+
+    if logged_in_user:
+        login_text = "Logget ind som: %s" % logged_in_user
+    else:
+        login_text = "Ikke logget ind (ingen bruger i URL)"
+
+    logud_url = "login_3.psp"
+
+    # ---- bygg HTML-fragmenter ----
+
+    if error_msg:
+        error_html = (
+            '<div class="error-box">'
+            'FEJL I SERVERKODEN:<br><pre>%s</pre></div>' % error_msg
+        )
+    else:
+        error_html = ""
+
+    if info_msg:
+        info_html = '<div class="info-box">%s</div>' % info_msg
+    else:
+        info_html = ""
+
+    rows_html = ""
+    if journal_rows:
+        for (senest, start, slut, sted, lok, diag, notat) in journal_rows:
+            rows_html += (
+                "<tr>"
+                "<td>%s</td>"
+                "<td>%s</td>"
+                "<td>%s</td>"
+                "<td>%s</td>"
+                "<td>%s</td>"
+                "<td>%s</td>"
+                '<td class=\\"cell-notat\\">%s</td>'
+                "</tr>"
+            ) % (senest, start, slut, sted, lok, diag, notat)
+    else:
+        rows_html = (
+            '<tr class="empty-row">'
+            '<td colspan="7">Ingen journalnotater registreret for denne patient.</td>'
+            '</tr>'
+        )
+
+    # ---- samlet HTML ----
+
+    html = """
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Journalnotater</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;
+      --sidebar:#f5f6f7;
+      --card:#ffffff;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --danger:#c24141;
+      --danger-hover:#a93737;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      background:var(--bg);
+      color:var(--text);
+    }
+
+    .layout{
+      min-height:100vh;
+      display:grid;
+      grid-template-columns:260px minmax(0,1fr);
+      gap:16px;
+      padding:16px;
+    }
+
+    .sidebar{
+      background:var(--sidebar);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:16px 14px;
+      display:flex;
+      flex-direction:column;
+    }
+    .nav-group{
+      display:flex;
+      flex-direction:column;
+      gap:8px;
+      margin-bottom:16px;
+    }
+    .nav-btn{
+      display:block;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:1px solid #e5e7eb;
+      background:#ffffff;
+      text-decoration:none;
+      color:#111827;
+      font-size:14px;
+      font-weight:600;
+      text-align:left;
+    }
+    .nav-btn:hover{background:#eef2f7;}
+    .nav-btn.active{
+      background:var(--primary);
+      color:#ffffff;
+      border-color:var(--primary);
+    }
+
+    .sidebar-bottom{
+      margin-top:auto;
+      display:flex;
+      flex-direction:column;
+      gap:6px;
+      font-size:11px;
+      color:var(--muted);
+    }
+    .btn-danger{
+      margin-top:8px;
+      width:100%%;
+      padding:10px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-danger:hover{background:var(--danger-hover);}
+    .btn-logout{
+      margin-top:4px;
+      padding:8px 12px;
+      border-radius:999px;
+      border:none;
+      background:var(--danger);
+      color:#fff;
+      font-weight:700;
+      text-align:center;
+      cursor:pointer;
+      text-decoration:none;
+      font-size:14px;
+    }
+    .btn-logout:hover{background:var(--danger-hover);}
+
+    .main{
+      display:flex;
+      flex-direction:column;
+      gap:16px;
+    }
+    .card{
+      background:var(--card);
+      border-radius:var(--radius);
+      border:1px solid var(--border);
+      padding:20px 24px;
+      box-shadow:0 4px 12px rgba(15,23,42,.06);
+      width:100%%;
+    }
+    .card-header{
+      display:flex;
+      flex-direction:column;
+      gap:4px;
+      margin-bottom:14px;
+    }
+    h1{
+      margin:0;
+      font-size:24px;
+      font-weight:800;
+    }
+    .subtitle{
+      margin:0;
+      font-size:14px;
+      color:var(--muted);
+    }
+    .patient-line{
+      margin-top:4px;
+      font-size:14px;
+    }
+    .badge{
+      display:inline-block;
+      padding:3px 10px;
+      border-radius:999px;
+      background:#eef6fb;
+      border:1px solid #cbd5e1;
+      font-size:13px;
+      font-weight:600;
+    }
+
+    .actions{
+      margin-top:6px;
+      margin-bottom:10px;
+      display:flex;
+      justify-content:space-between;
+      align-items:center;
+      gap:8px;
+    }
+    .btn-secondary{
+      display:inline-block;
+      padding:8px 14px;
+      border-radius:8px;
+      border:1px solid var(--border);
+      background:#ffffff;
+      font-size:14px;
+      font-weight:600;
+      text-decoration:none;
+      color:#111827;
+      cursor:pointer;
+    }
+    .btn-secondary:hover{
+      background:#eef2f7;
+    }
+
+    table{
+      width:100%%;
+      border-collapse:collapse;
+      font-size:14px;
+      margin-top:4px;
+    }
+    th,td{
+      padding:8px 10px;
+      border-bottom:1px solid #e5e7eb;
+      text-align:left;
+      vertical-align:top;
+    }
+    th{
+      background:#f9fafb;
+      font-weight:600;
+      font-size:12px;
+      text-transform:uppercase;
+      letter-spacing:.03em;
+      color:#6b7280;
+    }
+
+    .cell-notat{
+      max-width:420px;
+      white-space:pre-wrap;
+      word-break:break-word;
+    }
+    .empty-row td{
+      text-align:center;
+      font-style:italic;
+      color:var(--muted);
+      white-space:normal;
+    }
+
+    .error-box{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#fff2f2;
+      border:1px solid #f4c7c7;
+      color:#7a0f0f;
+      font-size:13px;
+      white-space:pre-wrap;
+    }
+    .info-box{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:8px;
+      background:#eff6ff;
+      border:1px solid #bfdbfe;
+      color:#1d4ed8;
+      font-size:13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+
+    <aside class="sidebar">
+      <div class="nav-group">
+        <a href="%(forside_url)s"     class="nav-btn">Forside</a>
+        <a href="%(cprsoeg_url)s"     class="nav-btn">CPR-søgning</a>
+        <a href="%(patientinfo_url)s" class="nav-btn">Patientinfo</a>
+        <a href="%(diagnoser_url)s"   class="nav-btn">Diagnoser</a>
+        <a href="%(journal_url)s"     class="nav-btn active">Journalnotat</a>
+        <a href="%(medicin_url)s"     class="nav-btn">Medicin</a>
+        <a href="%(brugerinfo_url)s"  class="nav-btn">Brugerinfo</a>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div>%(login_text)s</div>
+        <a href="%(logud_url)s" class="btn-logout">Log ud</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <section class="card">
+        <div class="card-header">
+          <h1>Journalnotater</h1>
+          <p class="subtitle">
+            Oversigt over patientens journalforløb – aktuelt valgt patient: %(patient_name)s.
+          </p>
+          <div class="patient-line">
+            Aktuel patient:
+            <span class="badge">%(patient_name)s (CPR: %(patient_cpr)s)</span>
+          </div>
+        </div>
+
+        %(error_html)s
+        %(info_html)s
+
+        <div class="actions">
+          <div style="color:var(--muted); font-size:14px;">
+            Journaloversigt
+          </div>
+          <div style="display:flex; gap:8px;">
+            <a href="%(export_json_url)s" class="btn-secondary">Eksporter som JSON</a>
+            <a href="%(add_url)s" class="btn-secondary">+ Tilføj journalnotat</a>
+          </div>
+        </div>
+
+        <table aria-label="Journalnotater">
+          <thead>
+            <tr>
+              <th>Senest opdateret</th>
+              <th>Forløb startdato</th>
+              <th>Afsluttet forløb</th>
+              <th>Behandlingssted</th>
+              <th>Lokation</th>
+              <th>Diagnose</th>
+              <th>Notat</th>
+            </tr>
+          </thead>
+          <tbody>
+            %(rows_html)s
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+  </div>
+</body>
+</html>
+""" % {
+        "forside_url": forside_url,
+        "cprsoeg_url": cprsoeg_url,
+        "patientinfo_url": patientinfo_url,
+        "diagnoser_url": diagnoser_url,
+        "journal_url": journal_url,
+        "medicin_url": medicin_url,
+        "brugerinfo_url": brugerinfo_url,
+        "sletdb_url": sletdb_url,
+        "login_text": login_text,
+        "logud_url": logud_url,
+        "patient_name": patient_name,
+        "patient_cpr": patient_cpr,
+        "error_html": error_html,
+        "info_html": info_html,
+        "add_url": add_url,
+        "export_json_url": export_json_url,
+        "rows_html": rows_html,
+    }
+
+    output = html
+
+# til sidst: skriv enten JSON eller HTML
+req.write(output)
+%>

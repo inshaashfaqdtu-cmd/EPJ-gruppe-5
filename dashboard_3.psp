@@ -1,0 +1,564 @@
+<%
+# Dashboard – bruger cpr + user fra URL og falder tilbage til session
+
+from mod_python import apache
+import mariadb
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+# Standardværdier
+cpr        = ""
+pt_name    = "Ukendt patient"
+pt_phone   = "-"
+pt_address = "-"
+db_error   = ""
+logged_in_user = ""
+
+# mini-lister
+diag_preview     = []
+journal_preview  = []
+medicin_preview  = []
+
+form = req.form
+
+def get_field(name):
+    v = form.getfirst(name.encode()) or form.getfirst(name)
+    if v is None:
+        return ""
+    try:
+        return v.decode().strip()
+    except AttributeError:
+        return v.strip()
+
+# --- læs user + cpr fra URL/POST ---
+logged_in_user = get_field("user")
+cpr            = get_field("cpr")
+
+# --- NYT: hvis ikke user i URL, så brug session ---
+if (not logged_in_user) and ("user" in session):
+    logged_in_user = session["user"]
+
+# --- hent patientdata + mini-lister hvis vi har CPR ---
+if cpr:
+    try:
+        conn = mariadb.connect(
+            user=DB_USER,
+            password=DB_PASS,
+            database=DB_NAME,
+            host="localhost"
+        )
+        cur = conn.cursor()
+
+        # tag patient_id med
+        cur.execute(
+            "SELECT patient_id, fornavn, efternavn, adresse, telefon "
+            "FROM patient WHERE cpr = ?",
+            (cpr,)
+        )
+        row = cur.fetchone()
+
+        if row:
+            patient_id, fn, ln, pt_address, pt_phone = row
+            pt_name = "%s %s" % (fn, ln)
+
+            # 3 nyeste diagnoser
+            cur.execute(
+                "SELECT icd10_kode, beskrivelse, startdato, status "
+                "FROM diagnose "
+                "WHERE patient_id = ? "
+                "ORDER BY startdato DESC "
+                "LIMIT 3",
+                (patient_id,)
+            )
+            for icd, besk, startdato, status in cur.fetchall():
+                diag_preview.append((
+                    icd or "",
+                    besk or "",
+                    startdato or "",
+                    status or ""
+                ))
+
+            # 3 nyeste journalnotater (efter senest_opdateret)
+            cur.execute(
+                "SELECT senest_opdateret, behandlingssted, diagnose, notat "
+                "FROM journal "
+                "WHERE patient_id = ? "
+                "ORDER BY senest_opdateret DESC "
+                "LIMIT 3",
+                (patient_id,)
+            )
+            for dato, sted, diag, notat in cur.fetchall():
+                snip = notat or ""
+                if len(snip) > 60:
+                    snip = snip[:57] + "..."
+                journal_preview.append((
+                    dato or "",
+                    sted or "",
+                    diag or "",
+                    snip
+                ))
+
+            # 3 nyeste medicinordinationer (efter startdato)
+            cur.execute(
+                "SELECT praeparat, styrke, dosis, status "
+                "FROM medicin "
+                "WHERE patient_id = ? "
+                "ORDER BY startdato DESC "
+                "LIMIT 3",
+                (patient_id,)
+            )
+            for prae, styrke, dosis, status in cur.fetchall():
+                medicin_preview.append((
+                    prae or "",
+                    styrke or "",
+                    dosis or "",
+                    status or ""
+                ))
+
+        cur.close()
+        conn.close()
+
+    except Exception as e:
+        db_error = "Databasefejl: %s" % e
+
+# Byg HTML-rækker til mini-diagnose-tabellen
+diag_preview_rows = ""
+if diag_preview:
+    for icd, besk, startdato, status in diag_preview:
+        diag_preview_rows += (
+            "<tr>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "</tr>"
+        ) % (icd, besk, startdato, status)
+else:
+    diag_preview_rows = (
+        '<tr class="empty-row">'
+        '<td colspan="4">Ingen diagnoser registreret for denne patient.</td>'
+        '</tr>'
+    )
+
+# Byg HTML-rækker til mini-journal-tabellen
+journal_preview_rows = ""
+if journal_preview:
+    for dato, sted, diag, snip in journal_preview:
+        journal_preview_rows += (
+            "<tr>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "</tr>"
+        ) % (dato, sted, diag, snip)
+else:
+    journal_preview_rows = (
+        '<tr class="empty-row">'
+        '<td colspan="4">Ingen journalnotater registreret for denne patient.</td>'
+        '</tr>'
+    )
+
+# Byg HTML-rækker til mini-medicin-tabellen
+medicin_preview_rows = ""
+if medicin_preview:
+    for prae, styrke, dosis, status in medicin_preview:
+        medicin_preview_rows += (
+            "<tr>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "</tr>"
+        ) % (prae, styrke, dosis, status)
+else:
+    medicin_preview_rows = (
+        '<tr class="empty-row">'
+        '<td colspan="4">Ingen medicin registreret for denne patient.</td>'
+        '</tr>'
+    )
+
+# --- tekst til nederste hjørne ---
+if logged_in_user:
+    user_info_text = "Logget ind som: %s" % logged_in_user
+else:
+    user_info_text = "Ikke logget ind (ingen bruger i URL)"
+
+# --- lille helper til at bygge links med user/cpr ---
+def make_url(base, include_cpr=False):
+    params = []
+    if include_cpr and cpr:
+        params.append("cpr=%s" % cpr)
+    if logged_in_user:
+        params.append("user=%s" % logged_in_user)
+    if params:
+        return base + "?" + "&".join(params)
+    return base
+
+# navigation-links
+dashboard_url   = make_url("dashboard_3.psp",   include_cpr=True)
+patientdb_url   = make_url("patientdatabase_3.psp", include_cpr=False)
+patientinfo_url = make_url("patientinfo_3.psp", include_cpr=True)
+diagnoser_url   = make_url("diagnoser_3.psp",   include_cpr=True)
+journal_url     = make_url("journal_3.psp",     include_cpr=True)
+medicin_url     = make_url("medicin_3.psp",     include_cpr=True)
+brugerinfo_url  = make_url("brugerinfo_3.psp",  include_cpr=True)
+
+# patientinfo-kort bruger samme URL
+patientinfo_card_url = patientinfo_url
+%>
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dashboard</title>
+  <style>
+    :root {
+      --bg:#d6e4ec;
+      --card:#f5f6f7;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --danger:#c24141;
+      --danger-hover:#a93a3a;
+      --radius:12px;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+      color: var(--text);
+      background: var(--bg);
+    }
+
+    .app {
+      min-height: 100dvh;
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      gap: 16px;
+      padding: 16px;
+    }
+
+    .sidebar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .nav-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .nav-link {
+      display: block;
+      text-decoration: none;
+      color: var(--text);
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-weight: 600;
+      line-height: 1.2;
+      transition: transform .05s ease, background .15s ease, border-color .15s ease;
+    }
+    .nav-link:hover {
+      background: #fff;
+      border-color: #d7dce1;
+      transform: translateY(-1px);
+    }
+    .nav-link.is-primary {
+      background: var(--primary);
+      color: white;
+      border-color: transparent;
+    }
+    .nav-link.is-primary:hover { background: var(--primary-hover); }
+
+    .spacer { flex: 1 1 auto; }
+
+    .logout {
+      display: block;
+      text-decoration: none;
+      text-align: center;
+      font-weight: 700;
+      color: white;
+      background: var(--danger);
+      border-radius: 12px;
+      padding: 12px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .logout:hover { background: var(--danger-hover); }
+
+    .main {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 16px;
+    }
+
+    .top {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+    }
+    .panel {
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .panel h2 {
+      margin: 0 0 10px 0;
+      font-size: 18px;
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .patient-card {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .patient-name {
+      display: inline-block;
+      font-weight: 800;
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      width: max-content;
+      box-shadow: 0 1px 0 rgba(15,23,42,.03);
+    }
+
+    .bottom {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+      min-height: 420px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      text-align: left;
+      background: #fafbfc;
+    }
+
+    /* mini-diagnose-, medicin- og journaltabeller */
+    .mini-table th, .mini-table td {
+      padding: 6px 8px;
+    }
+    .mini-table .empty-row td {
+      text-align: center;
+      font-style: italic;
+      color: var(--muted);
+    }
+
+    @media (max-width: 980px) {
+      .app { grid-template-columns: 1fr; }
+      .sidebar { order: 0; }
+      .main { order: 1; }
+      .top { grid-template-columns: 1fr; }
+      .bottom { grid-template-columns: 1fr; }
+    }
+
+    .section-title {
+      margin: 0 0 10px 0;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .link-panel {
+      display: block;
+      text-decoration: none;
+      color: inherit;
+      cursor: pointer;
+    }
+    .link-panel:visited,
+    .link-panel:hover,
+    .link-panel:active,
+    .link-panel:focus {
+      text-decoration: none;
+      color: inherit;
+      outline: none;
+    }
+    .link-panel:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .error-box{
+      margin-bottom:8px;
+      padding:8px 10px;
+      border-radius:8px;
+      background:#fff2f2;
+      border:1px solid #f4c7c7;
+      color:#7a0f0f;
+      font-size:14px;
+    }
+
+    .user-info {
+      font-size: 13px;
+      color: var(--muted);
+      padding: 6px 8px 0 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="nav-group">
+        <a class="nav-link is-primary" href="<%= dashboard_url %>">
+          Forside
+        </a>
+      </div>
+
+      <div class="nav-group">
+        <a class="nav-link" href="<%= patientdb_url %>">CPR-søgning</a>
+        <a class="nav-link" href="<%= patientinfo_url %>">Patientinfo</a>
+        <a class="nav-link" href="<%= diagnoser_url %>">Diagnoser</a>
+        <a class="nav-link" href="<%= journal_url %>">Journalnotat</a>
+        <a class="nav-link" href="<%= medicin_url %>">Medicin</a>
+      </div>
+
+      <div class="nav-group" style="border-top:1px solid var(--border); padding-top:8px;">
+        <a class="nav-link" href="<%= brugerinfo_url %>">Brugerinfo</a>
+      </div>
+
+      <div class="spacer"></div>
+
+      <div class="user-info" id="brugerinfo">
+        <%= user_info_text %>
+      </div>
+
+      <div class="nav-group">
+        <a class="logout" href="login_3.psp">Log ud</a>
+      </div>
+    </aside>
+
+    <!-- Main content -->
+    <main class="main">
+      <section class="top">
+        <a id="patientinfo_card"
+           href="<%= patientinfo_card_url %>"
+           class="card patient-card link-panel">
+          <h2 class="section-title">Patientinfo</h2>
+
+          <div class="error-box" style="<%= db_error and '' or 'display:none;' %>">
+            <%= db_error %>
+          </div>
+
+          <span id="patientName" class="patient-name"><%= pt_name %></span>
+
+          <div class="panel" style="margin-top:10px;">
+            <h2>Kontakt & nøgledata</h2>
+            <table>
+              <thead>
+                <tr><th>Felt</th><th>Værdi</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>CPR</td>
+                  <td id="fieldCpr"><%= cpr or "-" %></td>
+                </tr>
+                <tr>
+                  <td>Telefon</td>
+                  <td id="fieldPhone"><%= pt_phone or "-" %></td>
+                </tr>
+                <tr>
+                  <td>Adresse</td>
+                  <td id="fieldAddress"><%= pt_address or "-" %></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </a>
+
+        <a id="diagnoser" href="<%= diagnoser_url %>" class="panel link-panel">
+          <h2>Diagnoser</h2>
+          <table class="mini-table" aria-label="Seneste diagnoser">
+            <thead>
+              <tr>
+                <th>ICD-10</th>
+                <th>Beskrivelse</th>
+                <th>Startdato</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <%= diag_preview_rows %>
+            </tbody>
+          </table>
+        </a>
+      </section>
+
+      <section class="bottom">
+        <a id="medicin" href="<%= medicin_url %>" class="panel link-panel">
+          <h2>Medicin</h2>
+          <table class="mini-table" aria-label="Seneste medicinordinationer">
+            <thead>
+              <tr>
+                <th>Præparat</th>
+                <th>Styrke</th>
+                <th>Dosis</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <%= medicin_preview_rows %>
+            </tbody>
+          </table>
+        </a>
+
+        <a id="journal" href="<%= journal_url %>" class="panel link-panel">
+          <h2>Journalnotater</h2>
+          <table class="mini-table" aria-label="Seneste journalnotater">
+            <thead>
+              <tr>
+                <th>Senest opdateret</th>
+                <th>Behandlingssted</th>
+                <th>Diagnose</th>
+                <th>Notat</th>
+              </tr>
+            </thead>
+            <tbody>
+              <%= journal_preview_rows %>
+            </tbody>
+          </table>
+        </a>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
+
+
+

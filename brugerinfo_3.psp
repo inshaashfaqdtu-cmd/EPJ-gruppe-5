@@ -1,0 +1,164 @@
+<%
+from mod_python import apache
+import mariadb
+
+# Svar som HTML
+req.content_type = "text/html; charset=utf-8"
+
+form = req.form
+
+def get_field(name):
+    v = form.getfirst(name.encode()) or form.getfirst(name)
+    if v is None:
+        return ""
+    try:
+        return v.decode().strip()
+    except AttributeError:
+        return v.strip()
+
+# --- læs bruger + cpr fra URL/POST ---
+username = get_field("user") or get_field("username") or "Ukendt"
+cpr      = get_field("cpr")   # bruges kun til at sende tilbage – vises ikke
+
+# --- slå rolle op i databasen via brugernavn ---
+role = "Ikke angivet"
+
+if username and username != "Ukendt":
+    try:
+        conn = mariadb.connect(
+            user="st14",
+            password="st14_DB_password",
+            database="st14_DB",
+            host="localhost"
+        )
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT rolle FROM bruger WHERE brugernavn = ?",
+            (username,)
+        )
+        row = cur.fetchone()
+        if row and row[0]:
+            role = row[0]
+        cur.close()
+        conn.close()
+    except Exception:
+        # Hvis db-fejl → behold "Ikke angivet"
+        pass
+
+# --- byg link tilbage til dashboard_3.psp ---
+params = []
+if cpr:
+    params.append("cpr=%s" % cpr)
+if username != "Ukendt":
+    params.append("user=%s" % username)
+
+dashboard_url = "dashboard_3.psp"
+if params:
+    dashboard_url += "?" + "&".join(params)
+%>
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Brugerinfo</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;--card:#f5f6f7;--border:#e3e7eb;
+      --text:#0f172a;--muted:#6b7280;--radius:12px;
+      --primary:#41a2c6;--primary-hover:#3a92b2;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{
+      margin:0;
+      font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      color:var(--text);
+      background:var(--bg);
+      display:grid;
+      place-items:center;
+      padding:24px;
+    }
+    .panel{
+      width:min(520px,95vw);
+      background:#fff;
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      padding:22px 20px;
+      box-shadow:0 6px 22px rgba(0,0,0,.06);
+    }
+    h1{
+      text-align:center;
+      margin:0 0 6px;
+      font-size:24px;
+    }
+    .muted{
+      text-align:center;
+      margin:0 0 14px;
+      color:var(--muted);
+      font-size:14px;
+    }
+    table{
+      width:100%;
+      border-collapse:collapse;
+      margin-bottom:18px;
+      font-size:14px;
+    }
+    th,td{
+      padding:10px;
+      border-bottom:1px solid var(--border);
+      vertical-align:top;
+    }
+    th{
+      background:#fafbfc;
+      width:140px;
+      text-align:left;
+      font-weight:600;
+    }
+    .btn-back{
+      display:inline-block;
+      padding:9px 16px;
+      border-radius:10px;
+      background:var(--primary);
+      color:#fff;
+      font-weight:600;
+      text-decoration:none;
+      border:1px solid var(--primary);
+    }
+    .btn-back:hover{
+      background:var(--primary-hover);
+    }
+    .footer{
+      text-align:right;
+      font-size:13px;
+      color:var(--muted);
+      margin-top:6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h1>Brugerinfo</h1>
+    <p class="muted">Oplysninger om systembrugeren.</p>
+
+    <table aria-label="Brugeroplysninger">
+      <tbody>
+        <tr>
+          <th>Brugernavn</th>
+          <td><%= username %></td>
+        </tr>
+        <tr>
+          <th>Rolle</th>
+          <td><%= role %></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <a class="btn-back" href="<%= dashboard_url %>">Tilbage til dashboard</a>
+
+    <div class="footer">
+      Logget ind som <strong><%= username %></strong>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,329 @@
+<%
+from mod_python import apache
+import mariadb
+
+DB_USER = "st14"
+DB_PASS = "st14_DB_password"
+DB_NAME = "st14_DB"
+
+search_cpr_raw  = ""
+search_cpr_norm = ""
+patient_found   = False
+search_error    = ""
+logged_in_user  = ""
+
+def normalize_cpr_py(raw):
+    """
+    Normaliser CPR:
+      - fjern alt undtagen cifre
+      - kræv præcis 10 cifre
+    Returnér (digits10, 'DDMMÅÅ-XXXX') eller (None, None) hvis forkert.
+    """
+    if not raw:
+        return (None, None)
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) != 10:
+        return (None, None)
+    return (digits, digits[:6] + "-" + digits[6:])
+
+form = req.form
+
+# --- helper til at læse felter sikkert (bytes/str) ---
+def as_text(v):
+    if v is None:
+        return ""
+    try:
+        return v.decode().strip()
+    except AttributeError:
+        return str(v).strip()
+
+def get_field(name):
+    v = form.getfirst(name.encode()) or form.getfirst(name)
+    return as_text(v)
+
+# Læs evt. bruger fra form/URL
+logged_in_user = get_field("user")
+
+# Fallback: hvis ikke user i URL/POST, så tag den fra session
+if (not logged_in_user) and ("user" in session):
+    logged_in_user = session["user"]
+
+# Læs CPR fra formular (som bytes, ligesom på login/nødcpr)
+cpr_b = form.getfirst("cpr".encode())
+
+if req.method == "POST" and cpr_b:
+    search_cpr_raw = cpr_b.decode().strip()
+    digits10, cpr_norm = normalize_cpr_py(search_cpr_raw)
+
+    if not digits10:
+        search_error = "Ugyldigt CPR-format. Brug DDMMÅÅ-XXXX eller 10 cifre."
+    else:
+        search_cpr_norm = cpr_norm   # bruges til redirect/visning
+
+        try:
+            conn = mariadb.connect(
+                user=DB_USER,
+                password=DB_PASS,
+                database=DB_NAME,
+                host="localhost"
+            )
+            cur = conn.cursor()
+
+            # Søg uanset om CPR er gemt med ELLER uden bindestreg
+            # REPLACE(cpr,'-','') fjerner bindestregen i databasen
+            cur.execute(
+                "SELECT patient_id FROM patient WHERE REPLACE(cpr, '-', '') = ?",
+                (digits10,)
+            )
+            row = cur.fetchone()
+
+            if row:
+                patient_found = True
+            else:
+                search_error = "Ingen patient med dette CPR-nummer i databasen."
+
+            cur.close()
+            conn.close()
+
+        except Exception as e:
+            search_error = "Databasefejl: %s" % e
+
+# ellers (GET eller ingen CPR) gør vi bare ingenting
+%>
+
+<!DOCTYPE html>
+<html lang="da-DK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Patient Søgning</title>
+  <style>
+    :root{
+      --bg:#d6e4ec;
+      --card:#f5f6f7;
+      --border:#e3e7eb;
+      --text:#0f172a;
+      --muted:#6b7280;
+      --primary:#41a2c6;
+      --primary-hover:#3a92b2;
+      --radius:12px;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0;
+      min-height:100vh;
+      display:grid;
+      place-items:center;
+      background:var(--bg);
+      font-family:Cambria,Georgia,"Times New Roman",serif;
+      color:var(--text);
+      padding:24px;
+    }
+    .card{
+      width:min(420px,92vw);
+      background:var(--card);
+      border:1px solid var(--border);
+      border-radius:var(--radius);
+      box-shadow:0 6px 22px rgba(0,0,0,.06);
+      padding:22px;
+    }
+    h1{
+      margin:0 0 6px;
+      text-align:center;
+      font-size:28px;
+      font-weight:800;
+    }
+    .loggedin{
+      text-align:center;
+      font-size:14px;
+      color:var(--muted);
+      margin-bottom:12px;
+    }
+    label{
+      display:block;
+      font-weight:700;
+      margin:12px 0 6px;
+    }
+    input{
+      width:100%;
+      height:48px;
+      border:1px solid #cfd6dc;
+      border-radius:10px;
+      padding:0 14px;
+      font-size:16px;
+      background:#fff;
+      outline:none;
+    }
+    input::placeholder{color:#9aa3ab;}
+    .btn{
+      width:100%;
+      height:48px;
+      border-radius:10px;
+      border:1px solid transparent;
+      font-size:16px;
+      cursor:pointer;
+      font-weight:700;
+    }
+    .btn.primary{
+      background:var(--primary);
+      color:#fff;
+      border-color:var(--primary);
+    }
+    .btn.primary:hover{background:var(--primary-hover);}
+    .btn.ghost{
+      background:#fff;
+      color:#1f3a47;
+      border-color:#bcd0da;
+    }
+    .btn.ghost:hover{border-color:#9fbac6;}
+    .center{
+      text-align:center;
+      color:var(--muted);
+      margin:10px 0;
+      font-size:14px;
+    }
+    .help{
+      font-size:12px;
+      color:var(--muted);
+      margin-top:6px;
+    }
+    .flash, .error{
+      margin:0 0 10px;
+      padding:10px 12px;
+      border-radius:10px;
+      font-size:14px;
+    }
+    .flash{
+      border:1px solid #bcd0da;
+      background:#eef6fb;
+      color:#0f3a4a;
+    }
+    .error{
+      border:1px solid #f4c7c7;
+      background:#fff2f2;
+      color:#7a0f0f;
+    }
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <h1>Patient Søgning</h1>
+    <div class="loggedin" style="<%= logged_in_user and '' or 'display:none;' %>">
+      Logget ind som: <strong><%= logged_in_user %></strong>
+    </div>
+
+    <!-- Beskeder fra server -->
+    <div id="messages">
+      <div class="flash" style="<%= patient_found and '' or 'display:none;' %>">
+        Patient fundet i databasen. Åbner dashboard...
+      </div>
+      <div class="error" style="<%= search_error and '' or 'display:none;' %>">
+        <%= search_error %>
+      </div>
+    </div>
+
+    <form id="patientForm" method="post" novalidate>
+      <!-- sørg for at user følger med ved POST -->
+      <input type="hidden" name="user" value="<%= logged_in_user %>"/>
+
+      <label for="cpr">CPR-nummer</label>
+      <input
+        id="cpr"
+        name="cpr"
+        type="text"
+        inputmode="numeric"
+        maxlength="11"
+        placeholder="DDMMÅÅ-XXXX"
+        value="<%= search_cpr_raw %>"
+        required
+      />
+      <div class="help">Format: DDMMÅÅ-XXXX eller 10 cifre</div>
+
+      <div style="margin-top:12px; display:grid; gap:10px">
+        <button class="btn primary" type="submit">Søg i database</button>
+      </div>
+
+      <div class="center">eller</div>
+
+      <button class="btn ghost" type="button" id="emergencyBtn">Opret Nødcpr</button>
+    </form>
+  </main>
+
+  <script>
+    const form         = document.getElementById('patientForm');
+    const cprInput     = document.getElementById('cpr');
+    const messages     = document.getElementById('messages');
+    const emergencyBtn = document.getElementById('emergencyBtn');
+
+    const loggedInUser = "<%= logged_in_user %>";
+
+    function showError(msg) {
+      const div = document.createElement('div');
+      div.className = 'error js-msg';
+      div.textContent = msg;
+      messages.appendChild(div);
+    }
+
+    function clearMsgs() {
+      const extra = messages.querySelectorAll('.js-msg');
+      extra.forEach(el => el.remove());
+    }
+
+    function normalizeCprJs(raw) {
+      const digits = (raw || '').replace(/\D/g, '');
+      if (digits.length !== 10) return null;
+      return digits.slice(0,6) + '-' + digits.slice(6);
+    }
+
+    // Auto-indsæt bindestreg efter 6 cifre
+    cprInput.addEventListener('input', function () {
+      let v = cprInput.value.replace(/\D/g, '');
+      if (v.length > 6) {
+        v = v.slice(0, 6) + '-' + v.slice(6, 10);
+      }
+      cprInput.value = v.slice(0, 11);
+    });
+
+    // Klientside-validering
+    form.addEventListener('submit', function (e) {
+      clearMsgs();
+      const raw = cprInput.value.trim();
+      if (!raw) {
+        e.preventDefault();
+        showError('Udfyld CPR-nummer.');
+        return;
+      }
+      const norm = normalizeCprJs(raw);
+      if (!norm) {
+        e.preventDefault();
+        showError('Ugyldigt CPR-format. Brug DDMMÅÅ-XXXX eller 10 cifre.');
+        return;
+      }
+      cprInput.value = norm;
+    });
+
+    // Nød-CPR -> send user med videre (hvis vi har en)
+    emergencyBtn.addEventListener('click', function () {
+      let url = 'noedcpr_33.psp';
+      if (loggedInUser) {
+        url += '?user=' + encodeURIComponent(loggedInUser);
+      }
+      window.location.href = url;
+    });
+
+    // Redirect til dashboard hvis patient fundet
+    const patientFound = <%= (patient_found and "true") or "false" %>;
+    const cprNorm      = "<%= search_cpr_norm %>";
+
+    if (patientFound && cprNorm) {
+      setTimeout(function () {
+        let url = "dashboard_3.psp?cpr=" + encodeURIComponent(cprNorm);
+        if (loggedInUser) {
+          url += "&user=" + encodeURIComponent(loggedInUser);
+        }
+        window.location.href = url;
+      }, 800);
+    }
+  </script>
+</body>
+</html>
